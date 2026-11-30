@@ -6796,9 +6796,9 @@ dependencies = [
 
 [[package]]
 name = "tiberius-ng"
-version = "0.13.1"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ab253018afea08e630df81d678998e061b9b38d2acbe87f5466f792ae62070f"
+checksum = "0547bd8c7db99af35a56113ca3b01c333780ea6fb982c53d86af73dcbd64568c"
 dependencies = [
  "async-native-tls",
  "async-trait",
