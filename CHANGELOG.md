@@ -2,6 +2,12 @@
 
 All notable changes to **Tusk** (fast native Postgres-first DB client). Format loosely follows Keep a Changelog. Newest first.
 
+## [Unreleased]
+
+### Fixed
+- **A malformed spreadsheet can no longer crash or exhaust memory during import.** calamine moves to 0.39, closing RUSTSEC-2026-0628: a crafted legacy `.xls` (or `.xlsb` / `.ods`) workbook chosen for import could panic the parser or make it allocate without bound. Excel `.xlsx` files were not affected.
+- **Other vulnerable libraries are patched.** serde_json moves to 1.0.157 (RUSTSEC-2026-0650: a crafted JSON document could bypass the nesting limit and overflow the stack while being parsed — a JSON import file or a provider's reply, for instance; plus RUSTSEC-2026-0649 and -0659, which Tusk's code does not reach). curve25519-dalek, used by SSH tunnels, moves to 5.1.0 (RUSTSEC-2026-0620: wrong results on the AVX-512 backend, which Tusk's builds do not enable). Yanked releases of pin-project-lite and pretty-hex are replaced too.
+
 ## [0.13.1] - 2026-11-24
 
 This is the first published build of 0.13: v0.13.0 stopped at the release gate on the advisories fixed below, so its changes ship here. It also carries the security fixes of 0.12.5, which was never published either.
