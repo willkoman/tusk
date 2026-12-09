@@ -2,7 +2,7 @@
 
 All notable changes to **Tusk** (fast native Postgres-first DB client). Format loosely follows Keep a Changelog. Newest first.
 
-## [Unreleased]
+## [0.14.0] - 2026-12-09
 
 ### Added
 - **A diagnostics report for when something is slow.** Tusk now keeps a small timing log on your computer: how long each connect, query, page and metadata read took, and where the time went — waiting for the connection, the server round trip, or the window receiving and drawing the result. Each connect also times two trivial round trips, so the network's share is on record. **Settings → Diagnostics** copies or saves a report (version, platform, the newest part of the log) that you send yourself. The log never holds SQL text, result data, error messages, or host, user and database names, it is never transmitted, and it is capped at two 1 MB files.

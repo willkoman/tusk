@@ -3906,6 +3906,23 @@ export const TOPICS: Topic[] = [
       },
       {
         "k": "h",
+        "text": "v0.14.0 — encrypted history, diagnostics report, faster PostgreSQL runs",
+        "id": "v0-14-0"
+      },
+      {
+        "k": "list",
+        "items": [
+          "**Query history is encrypted on disk** with a key kept in the OS keychain, so a copied or backed-up history file cannot be read without it. Earlier history is encrypted the next time Tusk starts. See [[topic:history|History]].",
+          "**A diagnostics report for when something is slow.** Tusk keeps a local timing log — connect, query, page and metadata times, and where each went — and **Settings → Diagnostics** copies or saves it. It never holds SQL text, result data or host, user and database names, and is never sent anywhere.",
+          "**The running version is always visible** at the end of the status bar and on the connect screen; click it for Diagnostics.",
+          "**PostgreSQL reads come back faster over a slow network**: a run now costs two trips to the server before its first rows instead of up to six.",
+          "**Read-only connections close two gaps**: on SQL Server a write that follows a read in the same batch with no `;`, and on MySQL a `SELECT … INTO OUTFILE` hidden behind a `--` or a `$` name, are now refused.",
+          "**Tusk reads SQL the way each database reads it.** One per-engine tokenizer drives running a script, the read-only check and the editor, checked against all five engines. MySQL executable comments are read as the code MySQL runs.",
+          "**Security updates**: the spreadsheet reader (RUSTSEC-2026-0628), the JSON parser (RUSTSEC-2026-0650) and other libraries are patched."
+        ]
+      },
+      {
+        "k": "h",
         "text": "v0.13.1 — Amazon Bedrock, provider grid",
         "id": "v0-13-1"
       },
