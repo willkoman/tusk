@@ -409,6 +409,10 @@ function App() {
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   // Incremented to summon the What's-new panel on demand (command palette).
   const [whatsNewRequest, setWhatsNewRequest] = createSignal(0);
+  // The running version, shown in the status bar and on the connect screen. Empty
+  // outside Tauri or until the backend answers; the label hides itself then.
+  const [appVersion, setAppVersion] = createSignal("");
+  void commands.diagInfo().then((info) => setAppVersion(info.version)).catch(() => {});
   const [helpOpen, setHelpOpen] = createSignal(false);
   // "DDL & relationships" viewer (read-only — standalone signal, not DialogState).
   // name=null = opened from a schema node, straight into the whole-schema ERD.
@@ -705,6 +709,11 @@ function App() {
     transactionFromError,
     errorMessage: errMsg,
     now: () => performance.now(),
+    // The web view's side of a run, for the local diagnostics log: with the backend's
+    // own `run_query` line, the gap between the two is IPC and serialization.
+    diag: (t) => commands.diagEvent("op", {
+      label: t.label, conn: t.connectionId, prepare_ms: t.prepareMs, run_ms: t.runMs, total_ms: t.totalMs, ok: t.ok, cancelled: t.cancelled,
+    }),
     setInterval: (fn, ms) => { const handle = setInterval(fn, ms); operationTimers.add(handle); return handle; },
     clearInterval: (handle) => {
       clearInterval(handle as ReturnType<typeof setInterval>);
@@ -3845,8 +3854,10 @@ function App() {
             await loadDetail(tgt.table.schema, tgt.table.name, false, c);
         } catch { /* read-only grid until the detail loads later */ }
       },
+      label: "run",
       run: () => commands.runQuery({ connectionId: c.id, ownerId: runTabId, sql: sqlToRun, pageSize: PAGE, searchPath: runSchema }),
     });
+    const repliedAt = performance.now();
     if (mine && connectionOpen(c) && tabs().some((t) => t.id === runTabId))
       patchResult(runTabId, { elapsed: out.durationMs });
     if (!out.current) return false;
@@ -3892,6 +3903,22 @@ function App() {
           transactionStale: "",
         });
         if (mode === "base") patchTab(runTabId, { gridView: gridViewFor(0) });
+      }
+      if (res.kind === "rows") {
+        // How long the web view took to put the result on screen: `apply_ms` is the
+        // synchronous state update, `paint_ms` runs until the second frame after it
+        // (the first one that can show the new grid).
+        const appliedAt = performance.now();
+        const rows = res.rows.length;
+        const columns = res.columns.length;
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          commands.diagEvent("paint", {
+            conn: c.id, rows, columns,
+            apply_ms: Math.round((appliedAt - repliedAt) * 10) / 10,
+            paint_ms: Math.round((performance.now() - appliedAt) * 10) / 10,
+            hidden: document.hidden,
+          });
+        }));
       }
       if (res.kind === "exec" || DDL_RE.test(sqlToRun)) void loadSchema(c);
       return true;
@@ -4278,6 +4305,7 @@ function App() {
       connection: c,
       needs: "owner",
       tabId: id,
+      label: "page",
       release: null,
       history: null,
       busy: (on) => {
@@ -5922,6 +5950,11 @@ function App() {
       fallback={
         <div class="connect-screen">
           <div class="connect-utils">
+            <Show when={appVersion()}>
+              <button class="sb-version" title="Tusk version. Click for diagnostics." onClick={() => setSettingsOpen("diagnostics")}>
+                v{appVersion()}
+              </button>
+            </Show>
             <button class="icon" title="Manual (F1)" onClick={() => setHelpOpen(true)}><Icon name="help" /></button>
             <button class="icon" title="Settings" onClick={() => setSettingsOpen("editor")}><Icon name="gear" /></button>
           </div>
@@ -6767,6 +6800,11 @@ function App() {
                     <Show when={ci().selChars > 0}> · {ci().selChars} sel</Show>
                   </span>
                 )}
+              </Show>
+              <Show when={appVersion()}>
+                <button class="sb-version" title="Tusk version. Click for diagnostics." onClick={() => setSettingsOpen("diagnostics")}>
+                  v{appVersion()}
+                </button>
               </Show>
             </footer>
           </main>

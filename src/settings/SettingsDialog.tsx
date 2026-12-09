@@ -6,9 +6,10 @@ import { SlackPane, type SlackConnectionOption } from "./SlackPane";
 import { AiPane } from "./AiPane";
 import { AppearancePane } from "./AppearancePane";
 import { MonitorPane } from "./MonitorPane";
+import { DiagnosticsPane } from "./DiagnosticsPane";
 import { crashConsent, setCrashConsent } from "../store";
 
-export type SettingsTab = "editor" | "appearance" | "grid" | "plans" | "monitor" | "ai" | "slack" | "shortcuts" | "privacy";
+export type SettingsTab = "editor" | "appearance" | "grid" | "plans" | "monitor" | "ai" | "slack" | "shortcuts" | "privacy" | "diagnostics";
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: "editor", label: "Editor" },
@@ -20,6 +21,7 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: "slack", label: "Slack" },
   { id: "shortcuts", label: "Shortcuts" },
   { id: "privacy", label: "Privacy" },
+  { id: "diagnostics", label: "Diagnostics" },
 ];
 
 /**
@@ -228,6 +230,15 @@ export function SettingsDialog(props: {
                 The AI tab's sample-row toggle controls whether real values reach your AI provider.
                 Slack tokens and AI keys live only in the OS keychain.
               </div>
+              <div class="settings-note">
+                Query history is encrypted on disk with a key kept in the OS keychain, so a copied
+                or backed-up history file cannot be read without it. If the keychain is unavailable,
+                history is kept only until Tusk closes.
+              </div>
+            </Match>
+
+            <Match when={tab() === "diagnostics"}>
+              <DiagnosticsPane />
             </Match>
           </Switch>
         </div>

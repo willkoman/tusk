@@ -427,12 +427,14 @@ export const TOPICS: Topic[] = [
       },
       {
         "k": "p",
-        "md": "Statement splitting is engine-aware and matches execution. Auto-fold, linting, parameter detection and grid sort/filter share the lexer."
+        "md": "Statements, strings, names and comments are read by each engine's own rules, the same way the database reads them: one tokenizer drives running, the read-only check and the editor (highlighting, auto-fold, linting, parameter detection, grid sort/filter)."
       },
       {
         "k": "list",
         "items": [
-          "**MySQL** — `#` comments, `--` without trailing whitespace, backslash escapes inside quotes. Backtick identifiers are first-class on MySQL and SQLite.",
+          "**PostgreSQL and DuckDB** — block comments nest (`/* a /* b */ c */`), `E'…'` strings take backslash escapes, `$tag$` bodies (tags may hold non-ASCII letters), and `$` inside a name (`x$t$`) is part of the name.",
+          "**MySQL** — `#` comments, `--` without trailing whitespace, backslash escapes inside quotes (not inside backtick names). A `/*! … */` comment is code, as MySQL runs it; one whose end the server's version decides (a `*/` inside a string in it) is refused.",
+          "**SQLite** — backtick, `\"…\"` and `[…]` names, and `$name(…)` parameters. Backtick identifiers are first-class on MySQL and SQLite.",
           "**SQL Server** — `[bracketed identifiers]`, `N'literals'`, and nested block comments hold semicolons inertly.",
           "A line-only `GO` ends the batch without being sent to the server. `GO 5` is refused.",
           "A `;` inside `BEGIN … END`, `BEGIN TRY` or `CASE … END` belongs to the statement, so a `CREATE PROCEDURE` body runs whole.",
@@ -2696,14 +2698,21 @@ export const TOPICS: Topic[] = [
       {
         "k": "list",
         "items": [
-          "JSON per connection under `<app-config>/history/`, keyed by saved profile or by the ad-hoc destination.",
+          "One file per connection under `<app-config>/history/`, keyed by saved profile or by the ad-hoc destination.",
+          "**Encrypted on disk** (AES-256-GCM). The key is generated on first use and kept in the OS keychain, so a copied or backed-up history file cannot be read without it.",
+          "History written by earlier versions is encrypted in the background the next time Tusk starts. Encrypted files end in `.hist`; an older Tusk does not read them, and anything it writes beside them is merged in the next time this version loads that connection.",
           "Saves are debounced 500 ms and capped at the newest 500 entries per connection."
         ]
       },
       {
         "k": "tip",
         "kind": "warn",
-        "md": "If the history file cannot be written, Tusk degrades to in-memory history for the session and the log is lost on exit."
+        "md": "If the history file cannot be written, or the keychain is unavailable, Tusk keeps history in memory for the session and it is lost on exit. It is never written unencrypted instead."
+      },
+      {
+        "k": "tip",
+        "kind": "tip",
+        "md": "The encryption protects the file, not a session: anything running as your own user can ask the keychain for the key, as Tusk does. Open tab contents are kept by the web view for crash recovery and are not encrypted."
       },
       {
         "k": "h",
@@ -3321,7 +3330,27 @@ export const TOPICS: Topic[] = [
           [
             "**Privacy**",
             "Crash-report consent. Nothing is transmitted automatically."
+          ],
+          [
+            "**Diagnostics**",
+            "The running version, and a timing report to copy or save when something is slow."
           ]
+        ]
+      },
+      {
+        "k": "h",
+        "text": "Version and diagnostics",
+        "id": "diagnostics"
+      },
+      {
+        "k": "list",
+        "items": [
+          "The running version sits at the right end of the status bar and at the top of the connect screen. Click it for **Settings → Diagnostics**.",
+          "Tusk keeps a timing log on this computer: each connect, query, page and metadata read, with where the time went — waiting for the connection, the server round trip, the web view receiving and drawing the result — and how many rows and bytes came back.",
+          "Each connect also times two trivial round trips, which is the network's share of every later query.",
+          "**Copy report** / **Save report…** produce the version, platform and the newest 512 KB of that log, as text you send yourself.",
+          "The log never holds SQL text, result data, error messages, or host, user and database names. A statement appears as its leading keyword and its length.",
+          "It lives under `<app-config>/logs/` as `tusk.log` plus one older `tusk.1.log`, 1 MB each, and is never transmitted."
         ]
       },
       {
@@ -3718,7 +3747,7 @@ export const TOPICS: Topic[] = [
         "ordered": true,
         "items": [
           "**Engine-level** — a read-only session or open mode on Postgres, file-backed DuckDB, SQLite and MySQL. SQL Server has none, so the client guard is the whole enforcement.",
-          "**Statement classification** — read forms and non-writable transaction control pass. Writes, writable transaction modes, DDL and `COPY` reject before execution.",
+          "**Statement classification** — read forms and non-writable transaction control pass. Writes, writable transaction modes, DDL and `COPY` reject before execution. On SQL Server, where a batch needs no `;`, a statement that carries a word starting another statement (`EXEC`, `SET`, `DBCC`, `BEGIN` …) or an `OPENQUERY`/`OPENROWSET` call is refused too; bracket a column with such a name (`[set]`).",
           "**UI gating** — mutating sidebar items disable, [[topic:grid-editing|in-grid editing]] refuses to start, and imports are blocked in the backend."
         ]
       },
@@ -3838,6 +3867,7 @@ export const TOPICS: Topic[] = [
           "Every credential lives in the OS keychain (on Linux, the desktop's Secret Service), never in a config file and never sent to the frontend: database passwords, [[topic:ai|AI keys]], [[topic:slack|Slack tokens]].",
           "AI keys are bound to the approved HTTPS origin, so a changed API base cannot receive them.",
           "Profile metadata — host, port, user — is plain JSON without the password.",
+          "Query history is encrypted on disk with a key held in the keychain — see [[topic:history|History]].",
           "Nothing leaves the machine by default. The AI assistant sends a token-budgeted context, with sample rows behind their own toggle.",
           "The Slack bot posts approved query results to the workspace. Charts render locally, and mutations cannot run from Slack."
         ]

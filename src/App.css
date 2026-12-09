@@ -896,6 +896,7 @@ input[type="checkbox"]:disabled, input[type="radio"]:disabled { opacity: 0.45; c
 .connect-utils .icon { padding: 7px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-sm); }
 .connect-utils .icon:hover { border-color: var(--accent); }
 .connect-utils svg { width: 15px; height: 15px; }
+.connect-utils .sb-version { align-self: center; }
 .connect-layout { display: flex; gap: var(--s5); align-items: stretch; }
 
 .connect-card {
@@ -1998,6 +1999,7 @@ button.btn-keep { background: var(--panel-2); color: var(--text); border: 1px so
 .settings-pane { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-y: auto; scrollbar-gutter: stable; padding-right: var(--s2); }
 
 .modal label.settings-row,
+.modal div.diag-row,
 .slack-pane div.settings-row {
   display: grid; grid-template-columns: minmax(0, 1fr) 240px; align-items: center;
   gap: var(--s4); font-size: var(--fs-sm); font-weight: 400; color: var(--text);
@@ -2580,6 +2582,17 @@ button.ma-cell svg { width: 11px; height: 11px; }
 }
 .sb-sessions:hover:not(:disabled) { border-color: var(--border); color: var(--text); }
 .sb-sessions svg { width: 12px; height: 12px; }
+/* The running version, always in the corner; opens Settings → Diagnostics. */
+.sb-version {
+  flex: none; padding: 0 var(--s2); border: 1px solid transparent; border-radius: var(--r-xs);
+  background: none; color: var(--muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.sb-version:hover { border-color: var(--border); color: var(--text); }
+/* Diagnostics rows carry buttons, not a fixed-width field: the right column is as wide as they are. */
+.modal div.diag-row { grid-template-columns: minmax(0, 1fr) auto; }
+.diag-row .settings-inline { width: auto; justify-content: flex-end; }
+.diag-version { font-variant-numeric: tabular-nums; user-select: text; }
+.diag-path { user-select: all; word-break: break-all; }
 
 /* Phase 2: the views beyond Overview and Activity, the frozen-range pill, the events lane. */
 .mv-views { flex-wrap: wrap; }

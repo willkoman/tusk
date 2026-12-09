@@ -15,6 +15,7 @@
 //! any of them. A false positive (a bare column literally named `delete`) fails closed.
 
 use crate::script::{self, TransactionAction, TransactionEngine};
+use crate::sqllex::{self, Kind};
 
 /// Mutation keywords that must never appear ANYWHERE in a read-only statement, not
 /// just at the start. Catches writable CTEs (`WITH x AS (DELETE …) SELECT`), smuggled
@@ -25,6 +26,63 @@ const MUTATION_WORDS: [&str; 15] = [
     "grant", "revoke", "outfile", "dumpfile", "into", "lock",
 ];
 
+/// SQL Server only: words that begin a further statement in the same batch. T-SQL
+/// needs no `;` between statements, so `SELECT 1 EXEC('DROP TABLE t')` is a read
+/// followed by a write the server runs, and SQL Server has no session read-only mode to
+/// stop it. Every reserved keyword that can only start a statement is listed (FETCH,
+/// ELSE and END are not: `OFFSET … FETCH`, `CASE … ELSE … END`), plus the non-reserved
+/// Service Broker words (RECEIVE dequeues, SEND enqueues, END/MOVE/GET CONVERSATION)
+/// and the pass-through rowset functions, which run their text on another server. A
+/// bare column with one of these names fails closed; bracket it.
+const MSSQL_STATEMENT_WORDS: [&str; 46] = [
+    "add",
+    "backup",
+    "begin",
+    "break",
+    "bulk",
+    "checkpoint",
+    "close",
+    "commit",
+    "continue",
+    "conversation",
+    "dbcc",
+    "deallocate",
+    "declare",
+    "deny",
+    "dump",
+    "exec",
+    "execute",
+    "goto",
+    "if",
+    "kill",
+    "load",
+    "open",
+    "opendatasource",
+    "openquery",
+    "openrowset",
+    "print",
+    "raiserror",
+    "readtext",
+    "receive",
+    "reconfigure",
+    "restore",
+    "return",
+    "revert",
+    "rollback",
+    "save",
+    "send",
+    "set",
+    "setuser",
+    "shutdown",
+    "throw",
+    "trigger",
+    "updatetext",
+    "use",
+    "waitfor",
+    "while",
+    "writetext",
+];
+
 /// Blank out string literals, quoted identifiers, comments, and dollar-quoted bodies
 /// so keyword scanning can't be fooled by values like 'DROP TABLE…'. Engine-aware: SQL
 /// Server nests block comments and quotes identifiers with `[brackets]`, MySQL adds
@@ -32,121 +90,38 @@ const MUTATION_WORDS: [&str; 15] = [
 /// from the scan or invents keywords that are only a column name. MySQL executable
 /// comments keep a `/*!` marker because the server runs their bodies.
 pub(crate) fn mask_sql(sql: &str, engine: TransactionEngine) -> String {
-    let mssql = engine == TransactionEngine::MsSql;
     let b = sql.as_bytes();
-    let n = b.len();
-    let mut out = vec![b' '; n];
-    let mut i = 0usize;
-    while i < n {
-        let c = b[i];
-        // line comment
-        if c == b'-' && i + 1 < n && b[i + 1] == b'-' {
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // MySQL `#` comment to end of line
-        if c == b'#' && engine == TransactionEngine::MySql {
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // block comment (T-SQL nests them; the other engines do not)
-        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
-            let executable = i + 2 < n && b[i + 2] == b'!'
-                || i + 3 < n && b[i + 2].eq_ignore_ascii_case(&b'm') && b[i + 3] == b'!';
-            if executable {
-                // Preserve a marker. MySQL/MariaDB execute these comment bodies, so
-                // treating them like ordinary comments would hide mutations.
-                out[i] = b'/';
-                out[i + 1] = b'*';
-                out[i + 2] = b'!';
-            }
-            let mut depth = 1usize;
-            i += 2;
-            while i + 1 < n {
-                if b[i] == b'*' && b[i + 1] == b'/' {
-                    i += 2;
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    continue;
+    let mut out = vec![b' '; b.len()];
+    for t in sqllex::tokens(sql, engine) {
+        let (s, e) = (t.start, t.end);
+        match t.kind {
+            Kind::Space | Kind::Word | Kind::Number | Kind::Punct | Kind::Semi => {
+                for k in s..e {
+                    out[k] = b[k].to_ascii_lowercase();
                 }
-                if mssql && b[i] == b'/' && b[i + 1] == b'*' {
-                    i += 2;
-                    depth += 1;
-                    continue;
+            }
+            // A token the engine itself reads two ways (a MySQL `\'`, or a `/*!NNNNN`
+            // body whose end depends on the server version) cannot be classified: mark
+            // it like an executable comment, which fails the read-only verdict.
+            _ if t.ambiguous => out[s..s + 3].copy_from_slice(b"/*!"),
+            // MySQL/MariaDB execute these bodies, so treating them like ordinary
+            // comments would hide mutations. Keep a marker.
+            Kind::ExecComment => out[s..s + 3].copy_from_slice(b"/*!"),
+            // A quoted name becomes opaque `q` markers: `SELECT [insert] FROM "Update"`
+            // is a plain read, and its contents are no keyword. Quoted function names
+            // are rejected by the function policy.
+            Kind::QuotedIdent | Kind::Str if t.quote != b'\'' => {
+                out[s] = b'q';
+                if t.closed {
+                    out[e - 1] = b'q';
                 }
-                i += 1;
             }
-            if depth > 0 {
-                i = n;
-            }
-            continue;
+            Kind::Str
+            | Kind::Dollar
+            | Kind::LineComment
+            | Kind::BlockComment
+            | Kind::QuotedIdent => {}
         }
-        // SQL Server `[bracket]` identifier (`]]` escapes `]`). Like the other quoted
-        // identifier forms it becomes opaque `q` markers: `SELECT [insert] FROM [Update]`
-        // is a plain read, and a `'` inside a bracket must not open a phantom string.
-        if mssql && c == b'[' {
-            out[i] = b'q';
-            i += 1;
-            while i < n {
-                if b[i] == b']' {
-                    if i + 1 < n && b[i + 1] == b']' {
-                        i += 2;
-                        continue;
-                    }
-                    out[i] = b'q';
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        // quoted string / identifier (with doubled-quote escapes)
-        if c == b'\'' || c == b'"' || (c == b'`' && !mssql) {
-            let q = c;
-            if q != b'\'' {
-                // Quoted function names are rejected by the function policy. Keep
-                // an opaque identifier token without exposing its keyword content.
-                out[i] = b'q';
-            }
-            i += 1;
-            while i < n {
-                if b[i] == q {
-                    if i + 1 < n && b[i + 1] == q {
-                        i += 2;
-                        continue;
-                    }
-                    if q != b'\'' {
-                        out[i] = b'q';
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        // dollar-quoted body ($tag$ … $tag$; $1 is a param, not a tag). T-SQL has no
-        // dollar quoting — treating a `$…$` region as opaque there would hide real code.
-        if c == b'$' && !mssql {
-            if let Some(close) = script::dollar_tag_end(b, i) {
-                let tag = &b[i..=close];
-                let mut j = close + 1;
-                while j + tag.len() <= n && &b[j..j + tag.len()] != tag {
-                    j += 1;
-                }
-                i = (j + tag.len()).min(n);
-                continue;
-            }
-        }
-        out[i] = c.to_ascii_lowercase();
-        i += 1;
     }
     String::from_utf8(out).unwrap_or_default()
 }
@@ -155,7 +130,8 @@ pub(crate) fn mask_sql(sql: &str, engine: TransactionEngine) -> String {
 /// the engine's lexical rules. (`FOR UPDATE` row locks are caught by "update";
 /// `FOR SHARE` is checked separately.) `allow_show_create` exempts the `CREATE` of
 /// MySQL's `SHOW CREATE …` — a read whose own syntax carries a mutation keyword — and
-/// nothing else: a second mutation word still fails.
+/// nothing else: a second mutation word still fails. On SQL Server a word that starts
+/// another statement in the batch (`MSSQL_STATEMENT_WORDS`) counts as a mutation too.
 pub(crate) fn find_mutation_word_for(
     sql: &str,
     engine: TransactionEngine,
@@ -172,6 +148,11 @@ pub(crate) fn find_mutation_word_for(
         if !exempt {
             if let Some(w) = MUTATION_WORDS.iter().find(|w| **w == token) {
                 return Some(w);
+            }
+            if engine == TransactionEngine::MsSql {
+                if let Some(w) = MSSQL_STATEMENT_WORDS.iter().find(|w| **w == token) {
+                    return Some(w);
+                }
             }
             if previous == "for" && token == "share" {
                 return Some("share");
@@ -220,8 +201,14 @@ pub(crate) fn is_read_only_stmt(sql: &str, engine: TransactionEngine) -> bool {
     // (their content is not scanned as code), so the marker itself is the verdict: a
     // read that hides anything in an executable comment is not a read. `run_script`
     // and the Slack gate refused these already; the single-statement path did not.
-    if engine == TransactionEngine::MySql && mask_sql(sql, engine).contains("/*!") {
-        return false;
+    // `[` is no MySQL syntax outside a string, but MariaDB under `sql_mode=MSSQL` reads
+    // `[…]` as a quoted name — where a `'` inside it is no string. Refuse rather than
+    // guess which one this server runs.
+    if engine == TransactionEngine::MySql {
+        let masked = mask_sql(sql, engine);
+        if masked.contains("/*!") || masked.contains('[') {
+            return false;
+        }
     }
     find_mutation_word_for(sql, engine, allow_show_create).is_none()
 }
@@ -413,6 +400,27 @@ mod tests {
         assert!(is_read_only_stmt("SHOW CREATE TABLE t", mysql));
         assert!(!is_read_only_stmt(
             "SHOW CREATE TABLE t; DROP TABLE u",
+            mysql
+        ));
+        // A T-SQL batch needs no `;`: a second statement after the read is a write.
+        assert!(!is_read_only_stmt("SELECT 1 EXEC('DROP TABLE t')", mssql));
+        assert!(!is_read_only_stmt("SELECT 1 DBCC SHRINKDATABASE(0)", mssql));
+        assert!(is_read_only_stmt(
+            "SELECT [exec], [set] FROM t ORDER BY 1 OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
+            mssql
+        ));
+        assert!(is_read_only_stmt(
+            "SELECT CASE WHEN a = 1 THEN 1 ELSE 0 END FROM t",
+            mssql
+        ));
+        // MySQL `--` is a comment only before whitespace; `$` never opens a quote.
+        assert!(!is_read_only_stmt(
+            "SELECT 1 --1 INTO OUTFILE '/tmp/a'",
+            mysql
+        ));
+        assert!(is_read_only_stmt("SELECT 1 -- INTO OUTFILE", mysql));
+        assert!(!is_read_only_stmt(
+            "SELECT 1 AS a$t$ INTO OUTFILE '/tmp/b' -- $t$",
             mysql
         ));
         // A `#` comment is only a comment on MySQL.

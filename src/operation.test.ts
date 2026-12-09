@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Connected } from "./connections";
-import { createOperationRunner, isCancelledError, refusal, type HistoryDraft, type Operation, type OperationDeps } from "./operation";
+import { createOperationRunner, isCancelledError, refusal, type HistoryDraft, type Operation, type OperationDeps, type OperationTiming } from "./operation";
 import { IDLE_TRANSACTION, type TransactionStatus } from "./transaction";
 
 const conn = (id = "c1", generation = 1): Connected => ({
@@ -290,5 +290,38 @@ describe("createOperationRunner", () => {
     const w = world();
     const out = await createOperationRunner(w.deps).run(op(w, { history: null, prepare: async () => {}, run: async () => { throw new Error("boom"); } }));
     expect(!out.ok && out.stage).toBe("run");
+  });
+
+  it("a labelled operation reports its prepare and run time, and nothing else", async () => {
+    const timings: OperationTiming[] = [];
+    const w = world({ diag: (t) => timings.push(t) });
+    const runner = createOperationRunner(w.deps);
+    await runner.run(op(w, {
+      label: "run",
+      sql: "SELECT secret FROM t",
+      prepare: async () => { w.clock.now += 30; },
+      run: async () => { w.clock.now += 120; return 1; },
+    }));
+    await runner.run(op(w, { label: "run", run: async () => { w.clock.now += 5; throw new Error("query cancelled"); } }));
+    expect(timings).toEqual([
+      { label: "run", connectionId: "c1", prepareMs: 30, runMs: 120, totalMs: 150, ok: true, cancelled: false },
+      { label: "run", connectionId: "c1", prepareMs: 0, runMs: 5, totalMs: 5, ok: false, cancelled: true },
+    ]);
+    expect(JSON.stringify(timings)).not.toContain("secret");
+  });
+
+  it("no label, a refusal, or a failed prepare reports no timing; a throwing sink is contained", async () => {
+    const timings: OperationTiming[] = [];
+    const w = world({ diag: (t) => timings.push(t) });
+    const runner = createOperationRunner(w.deps);
+    await runner.run(op(w, { run: async () => 1 }));
+    await runner.run(op(w, { label: "run", history: null, prepare: async () => { throw new Error("no"); }, run: async () => 1 }));
+    w.tx.set("c1", active("t-owner"));
+    await runner.run(op(w, { label: "run", run: async () => 1 }));
+    expect(timings).toEqual([]);
+
+    const loud = world({ diag: () => { throw new Error("log is down"); } });
+    const out = await createOperationRunner(loud.deps).run(op(loud, { label: "run", run: async () => 7 }));
+    expect(out.ok && out.value).toBe(7);
   });
 });

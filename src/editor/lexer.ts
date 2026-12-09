@@ -22,7 +22,9 @@ import { sqlDialect } from "../sql/ident";
 
 export type SqlEngine = "postgres" | "duckdb" | "sqlite" | "mysql" | "mssql";
 
-export type SpanKind = "code" | "string" | "dquote" | "btick" | "bracket" | "line-comment" | "block-comment" | "dollar";
+// "exec" is a MySQL `/*! … */` executable comment: code to the server, so masking
+// keeps it, but no line of SQL a linter should check.
+export type SpanKind = "code" | "exec" | "string" | "dquote" | "btick" | "bracket" | "line-comment" | "block-comment" | "dollar";
 
 export type Span = { from: number; to: number; kind: SpanKind };
 export type Stmt = { from: number; to: number; text: string };
@@ -45,26 +47,258 @@ function isAlphaOrUnderscore(cc: number): boolean {
 }
 
 /**
- * If `doc[i]` (a `$`) begins a valid dollar-quote tag (`$$`, `$_$`, `$body$`),
- * return the index of its closing `$`. `$1` (a bind parameter) is not a tag → -1.
- * Mirrors `script.rs::dollar_tag_end`.
+ * If `doc[i]` (a `$`) begins a dollar-quote tag (`$$`, `$_$`, `$body$`, `$é$`), return
+ * the index of the `$` that closes the TAG; -1 when it opens none (`$1` is a bind
+ * parameter). Mirrors `sqllex.rs::dollar_tag_end` (PostgreSQL `dolq_start` /
+ * `dolq_cont`: letters, `_`, digits after the first, and any non-ASCII character).
  */
 export function dollarTagEnd(doc: string, i: number): number {
   const n = doc.length;
-  let j = i + 1;
-  while (j < n) {
+  if (i + 1 >= n) return -1;
+  const first = doc.charCodeAt(i + 1);
+  if (first === DOLLAR) return i + 1;
+  if (!(isAlphaOrUnderscore(first) || first >= 0x80)) return -1;
+  for (let j = i + 2; j < n; j++) {
     const cc = doc.charCodeAt(j);
-    if (cc === DOLLAR) {
-      // tag = doc[i+1 .. j]
-      if (j === i + 1) return j; // empty tag: $$
-      if (!isAlphaOrUnderscore(doc.charCodeAt(i + 1))) return -1;
-      for (let k = i + 1; k < j; k++) if (!isWord(doc.charCodeAt(k))) return -1;
-      return j;
-    }
-    if (isWord(cc)) j++;
-    else return -1;
+    if (cc === DOLLAR) return j;
+    if (!(isWord(cc) || cc >= 0x80)) return -1;
   }
   return -1;
+}
+
+// ---------------------------------------------------------------------------------
+// The tokenizer: a line-for-line mirror of `src-tauri/src/sqllex.rs`, which holds the
+// per-engine lexical rules (and their sources) every Rust scanner shares. The Rust
+// side is checked against the engines themselves; `lexer.parity.json` (written by the
+// Rust test `sqllex::parity::fixture`) pins this mirror to it token for token.
+
+export type TokKind =
+  | "space"
+  | "line-comment"
+  | "block-comment"
+  | "exec-comment"
+  | "string"
+  | "quoted"
+  | "dollar"
+  | "word"
+  | "number"
+  | "semi"
+  | "punct";
+
+export type Tok = {
+  kind: TokKind;
+  from: number;
+  to: number;
+  /** False when a quote, comment or dollar body runs to the end of the text. */
+  closed: boolean;
+  /** The opening quote of a string / quoted name (`'`, `"`, `` ` ``, `[`), else 0. */
+  quote: number;
+  /** The engine itself reads it two ways (MySQL `\'`, a version-gated `/*!` body). */
+  ambiguous: boolean;
+};
+
+const pgLike = (e: SqlEngine): boolean => e === "postgres" || e === "duckdb";
+const isTokSpace = (cc: number): boolean => cc === SPACE || cc === TAB || cc === NL || cc === 11 || cc === 12 || cc === CR;
+
+function lineCommentAt(doc: string, i: number, e: SqlEngine): boolean {
+  const cc = doc.charCodeAt(i);
+  if (cc === DASH && doc.charCodeAt(i + 1) === DASH) {
+    if (e !== "mysql") return true;
+    if (i + 2 >= doc.length) return true;
+    const next = doc.charCodeAt(i + 2);
+    return next <= 0x20 || next === 0x7f;
+  }
+  return cc === HASH && e === "mysql";
+}
+
+const lineEnd = (cc: number, e: SqlEngine): boolean =>
+  cc === NL || (cc === CR && (pgLike(e) || e === "mssql"));
+const nestsComments = (e: SqlEngine): boolean => pgLike(e) || e === "mssql";
+
+function wordStart(cc: number, e: SqlEngine): boolean {
+  if (isAlphaOrUnderscore(cc) || cc >= 0x80) return true;
+  if (e === "mysql") return (cc >= 48 && cc <= 57) || cc === DOLLAR;
+  if (e === "mssql") return cc === AT || cc === HASH;
+  return false;
+}
+
+function wordCont(cc: number, e: SqlEngine): boolean {
+  return isWord(cc) || cc === DOLLAR || cc >= 0x80 || (e === "mssql" && (cc === AT || cc === HASH));
+}
+
+/** Index just past the end marker closing the block comment at `i`, and whether it closed. */
+function blockEnd(doc: string, i: number, nested: boolean): { end: number; closed: boolean } {
+  const n = doc.length;
+  let j = i + 2;
+  let depth = 1;
+  while (j + 1 < n) {
+    if (doc.charCodeAt(j) === STAR && doc.charCodeAt(j + 1) === SLASH) {
+      j += 2;
+      if (--depth === 0) return { end: j, closed: true };
+      continue;
+    }
+    if (nested && doc.charCodeAt(j) === SLASH && doc.charCodeAt(j + 1) === STAR) {
+      j += 2;
+      depth++;
+      continue;
+    }
+    j++;
+  }
+  return { end: n, closed: false };
+}
+
+type Esc = "none" | "always" | "ambiguous";
+
+function quotedTok(doc: string, start: number, open: number, q: number, kind: TokKind, esc: Esc): Tok {
+  const close = q === LBRACK ? RBRACK : q;
+  const n = doc.length;
+  let j = open + 1;
+  let ambiguous = false;
+  while (j < n) {
+    const c = doc.charCodeAt(j);
+    if (esc !== "none" && c === BACKSLASH && j + 1 < n) {
+      if (esc === "ambiguous" && doc.charCodeAt(j + 1) === close) ambiguous = true;
+      j += 2;
+      continue;
+    }
+    if (c === close) {
+      if (doc.charCodeAt(j + 1) === close) {
+        j += 2;
+        continue;
+      }
+      return { kind, from: start, to: j + 1, closed: true, quote: q, ambiguous };
+    }
+    j++;
+  }
+  return { kind, from: start, to: n, closed: false, quote: q, ambiguous };
+}
+
+function execComment(doc: string, i: number): Tok {
+  const n = doc.length;
+  const raw = doc.indexOf("*/", i + 2);
+  const rawEnd = raw < 0 ? -1 : raw + 2;
+  let j = i + 3;
+  let codeEnd = -1;
+  while (j < n) {
+    if (doc.charCodeAt(j) === STAR && doc.charCodeAt(j + 1) === SLASH) {
+      codeEnd = j + 2;
+      break;
+    }
+    const t = token(doc, j, "mysql");
+    j = t.kind === "exec-comment" ? blockEnd(doc, j, false).end : t.to;
+  }
+  return {
+    kind: "exec-comment",
+    from: i,
+    to: codeEnd < 0 ? n : codeEnd,
+    closed: codeEnd >= 0,
+    quote: 0,
+    ambiguous: codeEnd !== rawEnd,
+  };
+}
+
+/** The token starting at `doc[i]` (`i < doc.length`), read with `e`'s rules. */
+export function token(doc: string, i: number, e: SqlEngine): Tok {
+  const n = doc.length;
+  const c = doc.charCodeAt(i);
+  const tok = (kind: TokKind, to: number, closed = true): Tok => ({ kind, from: i, to, closed, quote: 0, ambiguous: false });
+  if (isTokSpace(c)) {
+    let j = i + 1;
+    while (j < n && isTokSpace(doc.charCodeAt(j))) j++;
+    return tok("space", j);
+  }
+  if (lineCommentAt(doc, i, e)) {
+    let j = i + 1;
+    while (j < n && !lineEnd(doc.charCodeAt(j), e)) j++;
+    return tok("line-comment", j);
+  }
+  if (c === SLASH && doc.charCodeAt(i + 1) === STAR) {
+    const c2 = doc.charCodeAt(i + 2);
+    if (e === "mysql" && (c2 === BANG || ((c2 === 77 || c2 === 109) && doc.charCodeAt(i + 3) === BANG))) {
+      return execComment(doc, i);
+    }
+    const { end, closed } = blockEnd(doc, i, nestsComments(e));
+    return tok("block-comment", end, closed);
+  }
+  if (c === SQUOTE) return quotedTok(doc, i, i, SQUOTE, "string", e === "mysql" ? "ambiguous" : "none");
+  if (c === DQUOTE) {
+    return e === "mysql" ? quotedTok(doc, i, i, DQUOTE, "string", "ambiguous") : quotedTok(doc, i, i, DQUOTE, "quoted", "none");
+  }
+  if (c === BTICK && (e === "mysql" || e === "sqlite")) return quotedTok(doc, i, i, BTICK, "quoted", "none");
+  if (c === LBRACK && e === "mssql") return quotedTok(doc, i, i, LBRACK, "quoted", "none");
+  if (c === LBRACK && e === "sqlite") {
+    const close = doc.indexOf("]", i + 1);
+    const t = close < 0 ? tok("quoted", n, false) : tok("quoted", close + 1);
+    return { ...t, quote: LBRACK };
+  }
+  if (c === DOLLAR && pgLike(e)) {
+    const close = dollarTagEnd(doc, i);
+    if (close >= 0) {
+      const tag = doc.slice(i, close + 1);
+      const end = doc.indexOf(tag, close + 1);
+      return end < 0 ? tok("dollar", n, false) : tok("dollar", end + tag.length);
+    }
+  }
+  // SQLite parameters: `$name`, `@name`, `:name`, `#name`, with TCL `::` separators and
+  // one `(…)` suffix that may hold any non-space character, `;` included.
+  if (e === "sqlite" && (c === DOLLAR || c === AT || c === COLON || c === HASH)) {
+    let j = i + 1;
+    let named = 0;
+    while (j < n) {
+      const x = doc.charCodeAt(j);
+      if (wordCont(x, e)) {
+        named++;
+        j++;
+      } else if (x === LPAREN && named > 0) {
+        j++;
+        while (j < n && !isTokSpace(doc.charCodeAt(j)) && doc.charCodeAt(j) !== RPAREN) j++;
+        if (j < n && doc.charCodeAt(j) === RPAREN) j++;
+        break;
+      } else if (x === COLON && doc.charCodeAt(j + 1) === COLON) {
+        j += 2;
+      } else {
+        break;
+      }
+    }
+    if (named > 0) return tok("word", j);
+  }
+  // PostgreSQL `E'…'`: an `e` that is a whole word, right before a quote.
+  if (pgLike(e) && (c === 101 || c === 69) && doc.charCodeAt(i + 1) === SQUOTE) {
+    return quotedTok(doc, i, i + 1, SQUOTE, "string", "always");
+  }
+  if (wordStart(c, e)) {
+    let j = i + 1;
+    while (j < n && wordCont(doc.charCodeAt(j), e)) j++;
+    return tok("word", j);
+  }
+  if (c >= 48 && c <= 57) {
+    let j = i + 1;
+    while (j < n && (isWord(doc.charCodeAt(j)) || doc.charCodeAt(j) === DOT)) j++;
+    return tok("number", j);
+  }
+  return tok(c === SEMI ? "semi" : "punct", i + 1);
+}
+
+/** Every token of `doc`, read with `e`'s rules. */
+export function tokenize(doc: string, e: SqlEngine): Tok[] {
+  const out: Tok[] = [];
+  for (let i = 0; i < doc.length; ) {
+    const t = token(doc, i, e);
+    out.push(t);
+    i = t.to;
+  }
+  return out;
+}
+
+/** The next word after `i` (comments skipped with `e`'s rules), lowercased; "" if none. */
+function nextWord(doc: string, i: number, e: SqlEngine): string {
+  while (i < doc.length) {
+    const t = token(doc, i, e);
+    if (t.kind === "space" || t.kind === "line-comment" || t.kind === "block-comment") i = t.to;
+    else if (t.kind === "word") return asciiLower(doc.slice(i, t.to));
+    else break;
+  }
+  return "";
 }
 
 const HASH = 35; // #
@@ -77,11 +311,13 @@ const COMMA = 44; // ,
 const COLON = 58; // :
 const EQUALS = 61; // =
 const RBRACK = 93; // ]
+const AT = 64; // @
+const BANG = 33; // !
+const DOT = 46; // .
 const SPACE = 32;
 const TAB = 9;
 const CR = 13;
 
-const isSpaceOrControl = (cc: number): boolean => cc <= 32 || cc === 127;
 
 /**
  * A T-SQL `GO` batch separator occupying the rest of the line starting at `i`.
@@ -142,18 +378,6 @@ function blockCommentEnd(doc: string, start: number, nests: boolean): number {
   return -1;
 }
 
-/**
- * The next identifier word at or after `i`, lowercased — whitespace skipped only.
- * Mirrors `script.rs::peek_word`; it decides whether a `BEGIN` opens a T-SQL block
- * or a transaction.
- */
-function peekWord(doc: string, i: number): string {
-  const n = doc.length;
-  while (i < n && /\s/.test(doc[i])) i++;
-  const start = i;
-  while (i < n && isWord(doc.charCodeAt(i))) i++;
-  return doc.slice(start, i).toLowerCase();
-}
 
 /**
  * The head words of a statement spell `CREATE [OR REPLACE] [TEMP|TEMPORARY] TRIGGER`.
@@ -251,10 +475,6 @@ type MyHandler = "none" | "awaitFor" | "conditions" | "conditionsDone";
 function isMyWord(cc: number): boolean {
   return isWord(cc) || cc === DOLLAR || cc >= 0x80;
 }
-/** Rust's `u8::is_ascii_whitespace` (no vertical tab, unlike `\s`). */
-function isAsciiWs(cc: number): boolean {
-  return cc === SPACE || cc === TAB || cc === NL || cc === 12 || cc === CR;
-}
 /** ASCII-only lowercase, like Rust's `to_ascii_lowercase`. */
 function asciiLower(s: string): string {
   return s.replace(/[A-Z]+/g, (m) => m.toLowerCase());
@@ -267,27 +487,16 @@ function asciiLower(s: string): string {
  */
 function mysqlPeek(doc: string, i: number): { next: number; word: string; after: number } {
   const n = doc.length;
-  for (;;) {
-    while (i < n && isAsciiWs(doc.charCodeAt(i))) i++;
-    const dash =
-      i + 1 < n && doc.charCodeAt(i) === DASH && doc.charCodeAt(i + 1) === DASH &&
-      (i + 2 === n || isSpaceOrControl(doc.charCodeAt(i + 2)));
-    if (dash || (i < n && doc.charCodeAt(i) === HASH)) {
-      while (i < n && doc.charCodeAt(i) !== NL) i++;
-      continue;
-    }
-    if (i + 1 < n && doc.charCodeAt(i) === SLASH && doc.charCodeAt(i + 1) === STAR) {
-      const end = blockCommentEnd(doc, i, false);
-      if (end < 0) return { next: -1, word: "", after: n };
-      i = end;
-      continue;
-    }
-    break;
+  while (i < n) {
+    const t = token(doc, i, "mysql");
+    if (t.kind === "space" || t.kind === "line-comment") i = t.to;
+    else if (t.kind === "block-comment" || t.kind === "exec-comment") {
+      if (!t.closed) return { next: -1, word: "", after: n };
+      i = t.to;
+    } else if (t.kind === "word") return { next: doc.charCodeAt(i), word: asciiLower(doc.slice(i, t.to)), after: t.to };
+    else return { next: doc.charCodeAt(i), word: "", after: i };
   }
-  if (i >= n) return { next: -1, word: "", after: n };
-  const start = i;
-  while (i < n && isMyWord(doc.charCodeAt(i))) i++;
-  return { next: doc.charCodeAt(start), word: asciiLower(doc.slice(start, i)), after: i };
+  return { next: -1, word: "", after: n };
 }
 
 /** The token ending at `i` is a label: a `:` follows (`:=` is an assignment). */
@@ -522,7 +731,6 @@ export function lex(doc: string, engine: SqlEngine = sqlDialect() as SqlEngine):
   const mysql = engine === "mysql";
   const mssql = engine === "mssql";
   const sqlite = engine === "sqlite";
-  const bticks = mysql || sqlite;
   let i = 0;
   let codeStart = 0;
   let stmtStart = 0;
@@ -551,32 +759,10 @@ export function lex(doc: string, engine: SqlEngine = sqlDialect() as SqlEngine):
     const text = doc.slice(from, to);
     if (text.trim().length) stmts.push({ from, to, text });
   };
-  // Consume a quoted region ending at `quote`, honoring '' doubling and — on
-  // MySQL — backslash escape pairs (mirrors script.rs; `\'`/`\"` consumed
-  // leniently where Rust errors, since editor lexing cannot reject).
-  const quoted = (start: number, quote: number, kind: SpanKind) => {
-    pushCode(start);
-    i = start + 1;
-    while (i < n) {
-      const c = doc.charCodeAt(i);
-      if (mysql && c === BACKSLASH && i + 1 < n) {
-        i += 2;
-        continue;
-      }
-      if (c === quote) {
-        if (i + 1 < n && doc.charCodeAt(i + 1) === quote) {
-          i += 2;
-          continue;
-        }
-        i++;
-        break;
-      }
-      i++;
-    }
-    spans.push({ from: start, to: i, kind });
-    codeStart = i;
-    myPrev = "";
-    if (mysql) my.value(doc, i);
+  const span = (from: number, to: number, kind: SpanKind) => {
+    pushCode(from);
+    spans.push({ from, to, kind });
+    codeStart = to;
   };
 
   while (i < n) {
@@ -597,175 +783,101 @@ export function lex(doc: string, engine: SqlEngine = sqlDialect() as SqlEngine):
         continue;
       }
     }
-    // line comment  --…\n  (MySQL requires whitespace/EOL after `--`: `1--2` is math)
-    if (
-      cc === DASH && i + 1 < n && doc.charCodeAt(i + 1) === DASH &&
-      (!mysql || i + 2 >= n || isSpaceOrControl(doc.charCodeAt(i + 2)))
-    ) {
-      pushCode(i);
-      const start = i;
-      while (i < n && doc.charCodeAt(i) !== NL) i++;
-      spans.push({ from: start, to: i, kind: "line-comment" });
-      codeStart = i;
-      continue;
-    }
-    // MySQL `#` comment runs to end-of-line (a `;` inside must not split statements)
-    if (mysql && cc === HASH) {
-      pushCode(i);
-      const start = i;
-      while (i < n && doc.charCodeAt(i) !== NL) i++;
-      spans.push({ from: start, to: i, kind: "line-comment" });
-      codeStart = i;
-      continue;
-    }
-    // block comment  /* … */  (T-SQL nests them; the other engines do not)
-    if (cc === SLASH && i + 1 < n && doc.charCodeAt(i + 1) === STAR) {
-      pushCode(i);
-      const start = i;
-      i += 2;
-      let depth = 1;
-      while (i < n) {
-        if (doc.charCodeAt(i) === STAR && i + 1 < n && doc.charCodeAt(i + 1) === SLASH) {
-          i += 2;
-          if (--depth === 0) break;
-          continue;
-        }
-        if (mssql && doc.charCodeAt(i) === SLASH && i + 1 < n && doc.charCodeAt(i + 1) === STAR) {
-          i += 2;
-          depth++;
-          continue;
-        }
-        i++;
-      }
-      spans.push({ from: start, to: i, kind: "block-comment" });
-      codeStart = i;
-      continue;
-    }
-    // single-quoted string  '…'  ('' = escaped quote; MySQL also \-escapes)
-    if (cc === SQUOTE) {
-      quoted(i, SQUOTE, "string");
-      continue;
-    }
-    // double-quoted identifier  "…"  ("" = escaped quote; MySQL also \-escapes)
-    if (cc === DQUOTE) {
-      quoted(i, DQUOTE, "dquote");
-      continue;
-    }
-    // backtick identifier  `…`  (MySQL/SQLite; `` = escaped backtick)
-    if (bticks && cc === BTICK) {
-      quoted(i, BTICK, "btick");
-      continue;
-    }
-    // T-SQL `[bracket]` identifier (`]]` = escaped `]`)
-    if (mssql && cc === LBRACK) {
-      pushCode(i);
-      const start = i;
-      i++;
-      while (i < n) {
-        if (doc.charCodeAt(i) === RBRACK) {
-          i++;
-          if (i < n && doc.charCodeAt(i) === RBRACK) {
-            i++;
-            continue;
-          }
-          break;
-        }
-        i++;
-      }
-      spans.push({ from: start, to: i, kind: "bracket" });
-      codeStart = i;
-      continue;
-    }
-    // dollar-quoted body  $tag$ … $tag$  (not a T-SQL construct: `$` is an identifier
-    // and money-literal character there)
-    // (not MySQL either: `$` is an identifier char there, read by the word branch)
-    if (cc === DOLLAR && !mssql && !mysql) {
-      const end = dollarTagEnd(doc, i);
-      if (end >= 0) {
-        pushCode(i);
-        const start = i;
-        const delim = doc.slice(i, end + 1);
-        const dl = delim.length;
-        i = end + 1;
-        while (i < n) {
-          if (doc.charCodeAt(i) === DOLLAR && i + dl <= n && doc.slice(i, i + dl) === delim) {
-            i += dl;
-            break;
-          }
-          i++;
-        }
-        spans.push({ from: start, to: i, kind: "dollar" });
-        codeStart = i;
-        myPrev = "";
+    const t = token(doc, i, engine);
+    switch (t.kind) {
+      case "space": {
+        // Stop after a line feed: T-SQL's `GO` is recognised at a line start.
+        const nl = doc.indexOf("\n", i);
+        i = nl >= 0 && nl < t.to ? nl + 1 : t.to;
         continue;
       }
-      i++;
-      myPrev = "$";
-      continue;
-    }
-    // T-SQL statement blocks. Consumed as whole words so `BEGIN`/`END`/`CASE` inside
-    // an identifier (`ended`), a bracket, a string or a comment never counts.
-    if (mssql && isAlphaOrUnderscore(cc)) {
-      const start = i;
-      while (i < n && isWord(doc.charCodeAt(i))) i++;
-      const word = doc.slice(start, i).toLowerCase();
-      if (word === "case") blockDepth++;
-      else if (word === "begin") {
-        const next = peekWord(doc, i);
-        if (next !== "tran" && next !== "transaction" && next !== "distributed") blockDepth++;
-      } else if (word === "end") blockDepth = Math.max(0, blockDepth - 1);
-      continue;
-    }
-    // SQLite `CREATE TRIGGER … BEGIN … END` bodies. Whole words again, so `END`
-    // inside an identifier or a quoted region never closes the body; `CASE … END`
-    // is counted so an unpaired `END` cannot close the block early.
-    if (sqlite && isAlphaOrUnderscore(cc)) {
-      const start = i;
-      while (i < n && isWord(doc.charCodeAt(i))) i++;
-      const word = doc.slice(start, i).toLowerCase();
-      if (!inTrigger && head.length < 5) {
-        head.push(word);
-        inTrigger = sqliteTriggerHead(head);
+      case "number":
+        i = t.to;
+        continue;
+      case "line-comment":
+      case "block-comment":
+        span(i, t.to, t.kind);
+        i = t.to;
+        continue;
+      // MySQL runs an executable comment's body: code, kept apart so lint can skip it.
+      case "exec-comment":
+        span(i, t.to, "exec");
+        i = t.to;
+        continue;
+      case "string":
+      case "quoted":
+      case "dollar": {
+        const kind: SpanKind =
+          t.kind === "dollar" ? "dollar"
+          : t.quote === SQUOTE ? "string"
+          : t.quote === DQUOTE ? "dquote"
+          : t.quote === BTICK ? "btick"
+          : "bracket";
+        span(i, t.to, kind);
+        i = t.to;
+        myPrev = "";
+        if (mysql && t.kind !== "dollar") my.value(doc, i);
+        continue;
       }
-      if (inTrigger) {
-        if (word === "begin" || word === "case") blockDepth++;
-        else if (word === "end") blockDepth = Math.max(0, blockDepth - 1);
+      case "word": {
+        const start = i;
+        i = t.to;
+        // T-SQL statement blocks. Whole words, so BEGIN/END/CASE inside a name
+        // (`ended`, `@begin`), a bracket or a string never counts.
+        if (mssql) {
+          const word = asciiLower(doc.slice(start, i));
+          if (word === "case") blockDepth++;
+          else if (word === "begin") {
+            const next = nextWord(doc, i, engine);
+            if (next !== "tran" && next !== "transaction" && next !== "distributed") blockDepth++;
+          } else if (word === "end") blockDepth = Math.max(0, blockDepth - 1);
+        } else if (sqlite) {
+          // SQLite `CREATE TRIGGER … BEGIN … END` bodies; `CASE … END` is counted so an
+          // unpaired END cannot close the block early.
+          const word = asciiLower(doc.slice(start, i));
+          if (!inTrigger && head.length < 5) {
+            head.push(word);
+            inTrigger = sqliteTriggerHead(head);
+          }
+          if (inTrigger) {
+            if (word === "begin" || word === "case") blockDepth++;
+            else if (word === "end") blockDepth = Math.max(0, blockDepth - 1);
+          }
+        } else if (mysql) {
+          // MySQL stored-program bodies; a word may lead with a digit or a non-ASCII char.
+          const word = asciiLower(doc.slice(start, i));
+          if (mysqlHead === null) {
+            head.push(word);
+            mysqlHead = mysqlProgramHead(head);
+            myPrev = word;
+            if (mysqlHead) my.start(word);
+          } else if (mysqlHead) {
+            myPrev = my.word(doc, word, i, myPrev);
+            blockDepth = my.frames.length;
+          }
+        }
+        continue;
       }
-      continue;
-    }
-    // MySQL stored-program bodies. Whole words, so END inside an identifier, a string,
-    // a backtick name or a comment never counts; a word may lead with a digit or a
-    // non-ASCII char there.
-    if (mysql && isMyWord(cc)) {
-      const start = i;
-      while (i < n && isMyWord(doc.charCodeAt(i))) i++;
-      const word = asciiLower(doc.slice(start, i));
-      if (mysqlHead === null) {
-        head.push(word);
-        mysqlHead = mysqlProgramHead(head);
-        myPrev = word;
-        if (mysqlHead) my.start(word);
-      } else if (mysqlHead) {
-        myPrev = my.word(doc, word, i, myPrev);
-        blockDepth = my.frames.length;
-      }
-      continue;
-    }
-    // statement terminator (inside a T-SQL block it is part of the statement)
-    if (cc === SEMI && blockDepth === 0) {
-      i++;
-      pushCode(i); // include the ';' in the trailing code span
-      pushStmt(stmtStart, i);
-      codeStart = i;
-      stmtStart = i;
-      head = [];
-      inTrigger = false;
-      mysqlHead = null;
-      my = new MyProgram();
-      continue;
+      case "semi":
+        // statement terminator (inside a block it is part of the statement)
+        if (blockDepth === 0) {
+          i++;
+          pushCode(i); // include the ';' in the trailing code span
+          pushStmt(stmtStart, i);
+          codeStart = i;
+          stmtStart = i;
+          head = [];
+          inTrigger = false;
+          mysqlHead = null;
+          my = new MyProgram();
+          continue;
+        }
+        break;
+      case "punct":
+        break;
     }
 
-    if (mysql && !isAsciiWs(cc)) {
+    if (mysql) {
       myPrev = doc[i];
       if (cc === SEMI) my.semi();
       else my.punct(cc);
@@ -863,6 +975,7 @@ export function maskNonCode(
     if (s.from >= to) break;
     if (
       s.kind === "code" ||
+      s.kind === "exec" ||
       (keepDquote && (s.kind === "dquote" || s.kind === "btick" || s.kind === "bracket"))
     ) continue;
     const a = Math.max(s.from, from);

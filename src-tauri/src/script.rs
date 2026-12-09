@@ -1,4 +1,5 @@
 use crate::db::{AppError, TransactionMode, TransactionState, TransactionStatus};
+use crate::sqllex::{self, Kind};
 use bytes::Bytes;
 use futures_util::SinkExt;
 use tokio_postgres::Client;
@@ -22,31 +23,6 @@ fn flush(buf: Vec<u8>) -> String {
         "SQL splitter preserves UTF-8 input bytes"
     );
     String::from_utf8_lossy(&buf).into_owned()
-}
-
-/// If `b[i]` begins a valid dollar-quote tag (`$$`, `$_$`, `$body$`), return the
-/// index of its closing `$`. `$1` (a parameter) is not a dollar quote.
-pub(crate) fn dollar_tag_end(b: &[u8], i: usize) -> Option<usize> {
-    let n = b.len();
-    let mut j = i + 1;
-    while j < n {
-        let ch = b[j];
-        if ch == b'$' {
-            let tag = &b[i + 1..j];
-            if (tag.is_empty() || tag[0].is_ascii_alphabetic() || tag[0] == b'_')
-                && tag.iter().all(|&x| x.is_ascii_alphanumeric() || x == b'_')
-            {
-                return Some(j);
-            }
-            return None;
-        }
-        if ch.is_ascii_alphanumeric() || ch == b'_' {
-            j += 1;
-        } else {
-            return None;
-        }
-    }
-    None
 }
 
 /// Parse a SQL script for execution, respecting comments, quoted strings,
@@ -96,7 +72,11 @@ fn mssql_go_line(b: &[u8], start: usize) -> Option<(usize, bool)> {
     } else if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
         // An unterminated block comment is not a batch separator: leave the text to
         // the ordinary comment scanner.
-        i = block_comment_end_at(b, i, true)?;
+        let (end, closed) = sqllex::block_comment_end(b, i, true);
+        if !closed {
+            return None;
+        }
+        i = end;
         while i < n && space(b[i]) {
             i += 1;
         }
@@ -162,15 +142,16 @@ fn split_impl(
 
 /// The next identifier word at or after `i`, lowercased. Only whitespace is skipped —
 /// the block classifier below needs the word that immediately follows `BEGIN`.
-fn peek_word(b: &[u8], mut i: usize) -> String {
-    while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
+fn next_word(b: &[u8], mut i: usize, engine: TransactionEngine) -> String {
+    while i < b.len() {
+        let t = sqllex::token(b, i, engine);
+        match t.kind {
+            Kind::Space | Kind::LineComment | Kind::BlockComment => i = t.end,
+            Kind::Word => return String::from_utf8_lossy(&b[i..t.end]).to_ascii_lowercase(),
+            _ => break,
+        }
     }
-    let start = i;
-    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-        i += 1;
-    }
-    String::from_utf8_lossy(&b[start..i]).to_ascii_lowercase()
+    String::new()
 }
 
 /// The head words of a statement spell `CREATE [OR REPLACE] [TEMP|TEMPORARY] TRIGGER`.
@@ -412,12 +393,6 @@ const MYSQL_FUNCTION_BODY: [&str; 8] = [
     "return", "begin", "case", "if", "loop", "while", "repeat", "for",
 ];
 
-/// A MySQL unquoted-identifier byte: letters, digits, `_`, `$` and any non-ASCII byte.
-/// (MySQL has no dollar quoting, so `a$$b` is one name.)
-fn mysql_word_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
-}
-
 fn word_is(word: &[u8], keywords: &[&str]) -> bool {
     keywords
         .iter()
@@ -429,39 +404,19 @@ fn word_is(word: &[u8], keywords: &[&str]) -> bool {
 /// comments (`-- `, `#`, `/* */`).
 fn mysql_peek(b: &[u8], mut i: usize) -> (Option<u8>, &[u8], usize) {
     let n = b.len();
-    loop {
-        while i < n && b[i].is_ascii_whitespace() {
-            i += 1;
+    while i < n {
+        let t = sqllex::token(b, i, TransactionEngine::MySql);
+        match t.kind {
+            Kind::Space | Kind::LineComment => i = t.end,
+            // An executable comment between body tokens is skipped like the plain one
+            // it once was read as; the server's one-statement check is the boundary.
+            Kind::BlockComment | Kind::ExecComment if t.closed => i = t.end,
+            Kind::BlockComment | Kind::ExecComment => return (None, &[], n),
+            Kind::Word => return (Some(b[i]), &b[i..t.end], t.end),
+            _ => return (Some(b[i]), &[], i),
         }
-        let dash_comment = i + 1 < n
-            && b[i] == b'-'
-            && b[i + 1] == b'-'
-            && (i + 2 == n || b[i + 2].is_ascii_whitespace() || b[i + 2].is_ascii_control());
-        if dash_comment || (i < n && b[i] == b'#') {
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
-            match block_comment_end_at(b, i, false) {
-                Some(end) => {
-                    i = end;
-                    continue;
-                }
-                None => return (None, &[], n),
-            }
-        }
-        break;
     }
-    if i >= n {
-        return (None, &[], n);
-    }
-    let start = i;
-    while i < n && mysql_word_byte(b[i]) {
-        i += 1;
-    }
-    (Some(b[start]), &b[start..i], i)
+    (None, &[], n)
 }
 
 /// The token ending at `i` is a label: a `:` follows it (`:=` is an assignment).
@@ -890,309 +845,133 @@ fn split_core(
             cur.clear();
             continue;
         }
-        // line comment
-        if c == b'-'
-            && i + 1 < n
-            && b[i + 1] == b'-'
-            && (engine != TransactionEngine::MySql
-                || i + 2 == n
-                || b[i + 2].is_ascii_whitespace()
-                || b[i + 2].is_ascii_control())
-        {
-            while i < n && b[i] != b'\n' {
-                cur.push(b[i]);
-                i += 1;
+        // Everything lexical — comments, strings, quoted names, dollar bodies, words —
+        // is read by `sqllex` with this engine's own rules.
+        let t = sqllex::token(b, i, engine);
+        match t.kind {
+            Kind::Space => {
+                // Stop after a line feed: T-SQL's `GO` is recognised at a line start.
+                let end = b[i..t.end]
+                    .iter()
+                    .position(|&x| x == b'\n')
+                    .map_or(t.end, |p| i + p + 1);
+                cur.extend_from_slice(&b[i..end]);
+                i = end;
+                continue;
             }
-            continue;
-        }
-        // MySQL's `#` comment runs to end-of-line. Without engine-aware handling,
-        // a semicolon inside the comment can become a real COMMIT/ROLLBACK item.
-        if engine == TransactionEngine::MySql && c == b'#' {
-            while i < n && b[i] != b'\n' {
-                cur.push(b[i]);
-                i += 1;
+            Kind::LineComment | Kind::BlockComment | Kind::Number => {
+                cur.extend_from_slice(&b[i..t.end]);
+                i = t.end;
+                continue;
             }
-            continue;
-        }
-        // block comment (T-SQL nests them; the other engines do not)
-        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
-            let nests = engine == TransactionEngine::MsSql;
-            cur.push(b'/');
-            cur.push(b'*');
-            i += 2;
-            let mut depth = 1usize;
-            while i < n {
-                if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
-                    cur.push(b'*');
-                    cur.push(b'/');
-                    i += 2;
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                if nests && b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
-                    cur.push(b'/');
-                    cur.push(b'*');
-                    i += 2;
-                    depth += 1;
-                    continue;
-                }
-                cur.push(b[i]);
-                i += 1;
-            }
-            continue;
-        }
-        // single-quoted string
-        if c == b'\'' {
-            cur.push(b'\'');
-            i += 1;
-            while i < n {
-                if engine == TransactionEngine::MySql
-                    && b[i] == b'\\'
-                    && i + 1 < n
-                    && b[i + 1] == b'\''
-                {
+            // MySQL runs an executable comment's body; it is code inside this statement.
+            Kind::ExecComment => {
+                if checked && t.ambiguous {
                     return Err(AppError::new(
-                        "MySQL backslash-escaped quotes are ambiguous under NO_BACKSLASH_ESCAPES. Use doubled quotes.",
+                        "this MySQL executable comment (`/*! … */`) holds a `*/` inside a string or name, and MySQL ends the comment there or at the next `*/` depending on its version number. Move the `*/` out of the string.",
                     ));
                 }
-                if engine == TransactionEngine::MySql && b[i] == b'\\' && i + 1 < n {
-                    cur.push(b[i]);
-                    cur.push(b[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'\'' {
-                    if i + 1 < n && b[i + 1] == b'\'' {
-                        cur.push(b'\'');
-                        cur.push(b'\'');
-                        i += 2;
-                        continue;
-                    }
-                    cur.push(b'\'');
-                    i += 1;
-                    break;
-                }
-                cur.push(b[i]);
-                i += 1;
+                cur.extend_from_slice(&b[i..t.end]);
+                i = t.end;
+                continue;
             }
-            my_prev = MyPrev::Value;
-            mysql_body_value(b, i, &mut my, checked)?;
-            continue;
-        }
-        // double-quoted identifier
-        if c == b'"' {
-            cur.push(b'"');
-            i += 1;
-            while i < n {
-                if engine == TransactionEngine::MySql
-                    && b[i] == b'\\'
-                    && i + 1 < n
-                    && b[i + 1] == b'"'
-                {
-                    return Err(AppError::new(
-                        "MySQL backslash-escaped quotes are ambiguous under NO_BACKSLASH_ESCAPES. Use doubled quotes.",
-                    ));
+            Kind::Str | Kind::QuotedIdent | Kind::Dollar => {
+                if t.ambiguous {
+                    return Err(AppError::new(if t.quote == b'\'' {
+                        "MySQL backslash-escaped quotes are ambiguous under NO_BACKSLASH_ESCAPES. Use doubled quotes."
+                    } else {
+                        "MySQL backslash-escaped double quotes are ambiguous under NO_BACKSLASH_ESCAPES and ANSI_QUOTES. Use doubled quotes."
+                    }));
                 }
-                if engine == TransactionEngine::MySql && b[i] == b'\\' && i + 1 < n {
-                    cur.push(b[i]);
-                    cur.push(b[i + 1]);
-                    i += 2;
-                    continue;
+                cur.extend_from_slice(&b[i..t.end]);
+                i = t.end;
+                my_prev = MyPrev::Value;
+                if t.kind != Kind::Dollar && t.quote != b'[' {
+                    mysql_body_value(b, i, &mut my, checked)?;
                 }
-                if b[i] == b'"' {
-                    if i + 1 < n && b[i + 1] == b'"' {
-                        cur.push(b'"');
-                        cur.push(b'"');
-                        i += 2;
-                        continue;
-                    }
-                    cur.push(b'"');
-                    i += 1;
-                    break;
-                }
-                cur.push(b[i]);
-                i += 1;
+                continue;
             }
-            my_prev = MyPrev::Value;
-            mysql_body_value(b, i, &mut my, checked)?;
-            continue;
-        }
-        // MySQL and SQLite accept backtick-quoted identifiers. Keep delimiters inside
-        // one item; PostgreSQL/DuckDB must retain their native interpretation.
-        if matches!(engine, TransactionEngine::MySql | TransactionEngine::Sqlite) && c == b'`' {
-            cur.push(b'`');
-            i += 1;
-            while i < n {
-                if engine == TransactionEngine::MySql
-                    && b[i] == b'\\'
-                    && i + 1 < n
-                    && b[i + 1] == b'`'
-                {
-                    return Err(AppError::new(
-                        "MySQL backslash-escaped identifier quotes are ambiguous. Use doubled backticks.",
-                    ));
-                }
-                if engine == TransactionEngine::MySql && b[i] == b'\\' && i + 1 < n {
-                    cur.push(b[i]);
-                    cur.push(b[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'`' {
-                    cur.push(b'`');
-                    i += 1;
-                    if i < n && b[i] == b'`' {
-                        cur.push(b'`');
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                cur.push(b[i]);
-                i += 1;
-            }
-            my_prev = MyPrev::Value;
-            mysql_body_value(b, i, &mut my, checked)?;
-            continue;
-        }
-        // SQL Server `[bracket]` identifiers (`]]` escapes a literal `]`). A `;` or
-        // quote inside one is part of the name, not a statement boundary.
-        if engine == TransactionEngine::MsSql && c == b'[' {
-            cur.push(b'[');
-            i += 1;
-            while i < n {
-                if b[i] == b']' {
-                    cur.push(b']');
-                    i += 1;
-                    if i < n && b[i] == b']' {
-                        cur.push(b']');
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                cur.push(b[i]);
-                i += 1;
-            }
-            continue;
-        }
-        // dollar-quoted body. T-SQL has no dollar quoting (`$` is an identifier and
-        // money-literal character), so it must stay an ordinary code byte there. MySQL has
-        // none either: `$` is an identifier byte (`a$$b` is one name), read by the word
-        // branch below — treating `$$` as a quote merged `SELECT a$$b; …; SELECT x$$y`.
-        if c == b'$' && engine != TransactionEngine::MySql {
-            if engine != TransactionEngine::MsSql {
-                if let Some(end) = dollar_tag_end(b, i) {
-                    let delim = &b[i..=end];
-                    let dl = delim.len();
-                    cur.extend_from_slice(delim);
-                    i = end + 1;
-                    while i < n {
-                        if b[i] == b'$' && i + dl <= n && &b[i..i + dl] == delim {
-                            cur.extend_from_slice(delim);
-                            i += dl;
-                            break;
+            Kind::Word => {
+                let start = i;
+                i = t.end;
+                match engine {
+                    // T-SQL statement blocks. Whole words, so `BEGIN`/`END`/`CASE` inside
+                    // a name (`ended`, `@begin`), a bracket or a string never counts.
+                    TransactionEngine::MsSql => {
+                        let word = String::from_utf8_lossy(&b[start..i]).to_ascii_lowercase();
+                        match word.as_str() {
+                            "case" => block_depth += 1,
+                            "begin" => {
+                                // BEGIN TRAN[SACTION] / BEGIN DISTRIBUTED TRAN[SACTION]
+                                // start a transaction; everything else (BEGIN TRY/CATCH
+                                // included) is a block.
+                                let next = next_word(b, i, engine);
+                                if !matches!(next.as_str(), "tran" | "transaction" | "distributed")
+                                {
+                                    block_depth += 1;
+                                }
+                            }
+                            "end" => block_depth = block_depth.saturating_sub(1),
+                            _ => {}
                         }
-                        cur.push(b[i]);
-                        i += 1;
                     }
-                    my_prev = MyPrev::Value;
-                    continue;
-                }
-            }
-            cur.push(b'$');
-            i += 1;
-            continue;
-        }
-        // T-SQL statement blocks. Consumed as whole words so `BEGIN`/`END`/`CASE`
-        // inside an identifier (`ended`) or a bracket/string never counts.
-        if engine == TransactionEngine::MsSql && (c.is_ascii_alphabetic() || c == b'_') {
-            let start = i;
-            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            let word = String::from_utf8_lossy(&b[start..i]).to_ascii_lowercase();
-            match word.as_str() {
-                "case" => block_depth += 1,
-                "begin" => {
-                    let next = peek_word(b, i);
-                    // BEGIN TRAN[SACTION] / BEGIN DISTRIBUTED TRAN[SACTION] start a
-                    // transaction; everything else (incl. BEGIN TRY/CATCH) is a block.
-                    if !matches!(next.as_str(), "tran" | "transaction" | "distributed") {
-                        block_depth += 1;
+                    // SQLite trigger bodies. `CASE … END` is counted too: an unpaired `END`
+                    // in the body would close the block early.
+                    TransactionEngine::Sqlite => {
+                        let word = String::from_utf8_lossy(&b[start..i]).to_ascii_lowercase();
+                        if !in_trigger && head.len() < 5 {
+                            head.push(word.clone());
+                            in_trigger = sqlite_trigger_head(&head);
+                        }
+                        if in_trigger {
+                            match word.as_str() {
+                                "begin" | "case" => block_depth += 1,
+                                "end" => block_depth = block_depth.saturating_sub(1),
+                                _ => {}
+                            }
+                        }
                     }
-                }
-                "end" => block_depth = block_depth.saturating_sub(1),
-                _ => {}
-            }
-            cur.extend_from_slice(&b[start..i]);
-            continue;
-        }
-        // SQLite trigger bodies. Whole words again, so `END` inside an identifier
-        // (`appended`) or a quoted string never closes the body. `CASE … END` is
-        // counted too: an unpaired `END` in the body would close the block early.
-        if engine == TransactionEngine::Sqlite && (c.is_ascii_alphabetic() || c == b'_') {
-            let start = i;
-            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            let word = String::from_utf8_lossy(&b[start..i]).to_ascii_lowercase();
-            if !in_trigger && head.len() < 5 {
-                head.push(word.clone());
-                in_trigger = sqlite_trigger_head(&head);
-            }
-            if in_trigger {
-                match word.as_str() {
-                    "begin" | "case" => block_depth += 1,
-                    "end" => block_depth = block_depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            cur.extend_from_slice(&b[start..i]);
-            continue;
-        }
-        // MySQL stored-program bodies. Whole words, so `END` inside an identifier
-        // (`backend`), a string, a backtick name or a comment never counts. A word may
-        // start with a digit or a non-ASCII byte there (`1end`, `fïnend` are names).
-        if engine == TransactionEngine::MySql && mysql_word_byte(c) {
-            let start = i;
-            while i < n && mysql_word_byte(b[i]) {
-                i += 1;
-            }
-            // `DELIMITER //` is the mysql command-line client's, not SQL: refuse it like a
-            // psql meta-command instead of sending it. (Streaming: a word that runs to
-            // the end of the chunk may continue in the next one.)
-            if checked
-                && mysql_head.is_none()
-                && head.is_empty()
-                && b[start..i].eq_ignore_ascii_case(b"delimiter")
-                && !(stream && i >= n)
-            {
-                return Err(AppError::new(
-                    "DELIMITER is a mysql command-line client command, not SQL. Remove the DELIMITER lines: Tusk finds where a stored program's BEGIN … END body ends by itself.",
-                ));
-            }
-            match mysql_head {
-                None => {
-                    head.push(String::from_utf8_lossy(&b[start..i]).to_ascii_lowercase());
-                    mysql_head = mysql_program_head(&head);
-                    my_prev = MyPrev::Word(start, i);
-                    if mysql_head == Some(true) {
-                        my.start(head.last().map(String::as_str).unwrap_or_default());
+                    // MySQL stored-program bodies. A word may start with a digit or a
+                    // non-ASCII byte there (`1end`, `fïnend` are names).
+                    TransactionEngine::MySql => {
+                        // `DELIMITER //` is the mysql command-line client's, not SQL: refuse
+                        // it like a psql meta-command instead of sending it. (Streaming: a
+                        // word that runs to the end of the chunk may continue in the next.)
+                        if checked
+                            && mysql_head.is_none()
+                            && head.is_empty()
+                            && b[start..i].eq_ignore_ascii_case(b"delimiter")
+                            && !(stream && i >= n)
+                        {
+                            return Err(AppError::new(
+                                "DELIMITER is a mysql command-line client command, not SQL. Remove the DELIMITER lines: Tusk finds where a stored program's BEGIN … END body ends by itself.",
+                            ));
+                        }
+                        match mysql_head {
+                            None => {
+                                head.push(
+                                    String::from_utf8_lossy(&b[start..i]).to_ascii_lowercase(),
+                                );
+                                mysql_head = mysql_program_head(&head);
+                                my_prev = MyPrev::Word(start, i);
+                                if mysql_head == Some(true) {
+                                    my.start(head.last().map(String::as_str).unwrap_or_default());
+                                }
+                            }
+                            Some(true) => {
+                                my_prev = mysql_body_word(b, start, i, my_prev, &mut my, checked)?;
+                                block_depth = my.frames.len();
+                            }
+                            // Not a stored program: nothing in it can open a block.
+                            Some(false) => {}
+                        }
                     }
+                    TransactionEngine::Postgres | TransactionEngine::DuckDb => {}
                 }
-                Some(true) => {
-                    my_prev = mysql_body_word(b, start, i, my_prev, &mut my, checked)?;
-                    block_depth = my.frames.len();
-                }
-                // Not a stored program: nothing in it can open a block.
-                Some(false) => {}
+                cur.extend_from_slice(&b[start..i]);
+                continue;
             }
-            cur.extend_from_slice(&b[start..i]);
-            continue;
+            Kind::Semi | Kind::Punct => {}
         }
         // statement terminator
         if c == b';' && block_depth > 0 {
@@ -1328,37 +1107,6 @@ fn split_core(
     })
 }
 
-/// Byte index just past the `*/` that closes the block comment starting at `s[0..2]`,
-/// or `None` when it never closes. `nests` mirrors T-SQL, where `/*` inside a block
-/// comment opens a nested one.
-fn block_comment_end(s: &str, nests: bool) -> Option<usize> {
-    block_comment_end_at(s.as_bytes(), 0, nests)
-}
-
-/// `block_comment_end` over a byte slice: the index just past the `*/` closing the
-/// comment that starts at `start`.
-fn block_comment_end_at(b: &[u8], start: usize, nests: bool) -> Option<usize> {
-    let mut i = start + 2;
-    let mut depth = 1usize;
-    while i + 1 < b.len() {
-        if b[i] == b'*' && b[i + 1] == b'/' {
-            i += 2;
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-            continue;
-        }
-        if nests && b[i] == b'/' && b[i + 1] == b'*' {
-            i += 2;
-            depth += 1;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Skip leading whitespace and comment lines, returning the SQL that follows.
 pub fn effective_start(s: &str) -> &str {
     effective_start_for(s, TransactionEngine::Postgres)
@@ -1370,23 +1118,18 @@ pub fn effective_start(s: &str) -> &str {
 /// a write slips past the read-only guard on the one engine with no server-side
 /// enforcement.
 pub fn effective_start_for(s: &str, engine: TransactionEngine) -> &str {
-    let nests = engine == TransactionEngine::MsSql;
-    let mut rest = s.trim_start();
-    loop {
-        if let Some(r) = rest.strip_prefix("--") {
-            match r.find('\n') {
-                Some(nl) => rest = r[nl + 1..].trim_start(),
-                None => return "",
-            }
-        } else if rest.starts_with("/*") {
-            match block_comment_end(rest, nests) {
-                Some(end) => rest = rest[end..].trim_start(),
-                None => return "",
-            }
-        } else {
-            return rest;
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let t = sqllex::token(b, i, engine);
+        match t.kind {
+            Kind::Space | Kind::LineComment => i = t.end,
+            Kind::BlockComment if t.closed => i = t.end,
+            Kind::BlockComment => return "",
+            _ => return &s[i..],
         }
     }
+    ""
 }
 
 fn is_read(sql: &str) -> bool {
@@ -1478,133 +1221,29 @@ fn statement_words(sql: &str) -> Vec<String> {
 /// Lowercased identifier-ish words of one statement, with the engine's quoting rules.
 /// `brackets` matters for SQL Server, where `SAVE TRANSACTION [a;b]` names a savepoint.
 fn statement_words_for(sql: &str, engine: TransactionEngine) -> Vec<String> {
-    let brackets = engine == TransactionEngine::MsSql;
-    let b = effective_start_for(sql, engine).as_bytes();
+    let s = effective_start_for(sql, engine);
+    let b = s.as_bytes();
     let mut words = Vec::new();
-    let mut i = 0usize;
-    while i < b.len() {
-        if brackets && b[i] == b'[' {
-            i += 1;
-            let mut word = Vec::new();
-            while i < b.len() {
-                if b[i] == b']' {
-                    i += 1;
-                    if i < b.len() && b[i] == b']' {
-                        word.push(b']');
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                word.push(b[i]);
-                i += 1;
-            }
-            if !word.is_empty() {
-                words.push(String::from_utf8_lossy(&word).to_ascii_lowercase());
-            }
-            continue;
-        }
-        if b[i] == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // `#` is a comment only on MySQL; on SQL Server it starts a temp-table name.
-        if b[i] == b'#' && engine == TransactionEngine::MySql {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i + 1 < b.len() {
-                if b[i] == b'*' && b[i + 1] == b'/' {
-                    i += 2;
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                // T-SQL nests block comments: a classifier that stops at the first
-                // `*/` would read commented-out text as a real transaction command.
-                if brackets && b[i] == b'/' && b[i + 1] == b'*' {
-                    i += 2;
-                    depth += 1;
-                    continue;
-                }
-                i += 1;
-            }
-            if depth > 0 {
-                i = b.len();
-            }
-            continue;
-        }
-        if b[i] == b'\'' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' && i + 1 < b.len() {
-                    i += 2;
-                } else if b[i] == b'\'' {
-                    i += 1;
-                    if i < b.len() && b[i] == b'\'' {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    i += 1;
+    for t in sqllex::tokens(s, engine) {
+        let text = &b[t.start..t.end];
+        match t.kind {
+            Kind::Word => words.push(String::from_utf8_lossy(text).to_ascii_lowercase()),
+            // `1.5` reads as the words `1` and `5`, as it always has here.
+            Kind::Number => words.extend(
+                text.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+                    .filter(|w| !w.is_empty())
+                    .map(|w| String::from_utf8_lossy(w).to_ascii_lowercase()),
+            ),
+            // A quoted name is a word too: `SAVE TRANSACTION [a;b]` names a savepoint
+            // on SQL Server. (So is MySQL's `"…"`, a name under ANSI_QUOTES.)
+            Kind::QuotedIdent | Kind::Str if t.quote != b'\'' => {
+                let inner = sqllex::quoted_content(text, t.quote, t.closed);
+                if !inner.is_empty() {
+                    words.push(inner.to_ascii_lowercase());
                 }
             }
-            continue;
+            _ => {}
         }
-        if b[i] == b'$' {
-            if let Some(end) = dollar_tag_end(b, i) {
-                let delim = &b[i..=end];
-                i = end + 1;
-                while i + delim.len() <= b.len() && &b[i..i + delim.len()] != delim {
-                    i += 1;
-                }
-                i = (i + delim.len()).min(b.len());
-                continue;
-            }
-        }
-        if matches!(b[i], b'"' | b'`') {
-            let quote = b[i];
-            i += 1;
-            let mut word = Vec::new();
-            while i < b.len() {
-                if b[i] == quote {
-                    i += 1;
-                    if i < b.len() && b[i] == quote {
-                        word.push(quote);
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    word.push(b[i]);
-                    i += 1;
-                }
-            }
-            if !word.is_empty() {
-                words.push(String::from_utf8_lossy(&word).to_ascii_lowercase());
-            }
-            continue;
-        }
-        if b[i].is_ascii_alphanumeric() || b[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            words.push(String::from_utf8_lossy(&b[start..i]).to_ascii_lowercase());
-            continue;
-        }
-        i += 1;
     }
     words
 }
@@ -2234,57 +1873,7 @@ fn item_sql(item: &Item) -> Option<&str> {
 }
 
 pub fn contains_mysql_executable_comment(sql: &str) -> bool {
-    let b = sql.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        if b[i] == b'\'' || b[i] == b'"' || b[i] == b'`' {
-            let quote = b[i];
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' && i + 1 < b.len() {
-                    i += 2;
-                } else if b[i] == quote {
-                    i += 1;
-                    if i < b.len() && b[i] == quote {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Ordinary comments cannot carry executable content: the server discards
-        // `-- …` / `# …` to end of line, and a `/*!` inside a plain `/* … */`
-        // block dies with the enclosing comment (MySQL comments do not nest).
-        if b[i] == b'#'
-            || (b[i] == b'-'
-                && i + 1 < b.len()
-                && b[i + 1] == b'-'
-                && b.get(i + 2)
-                    .is_none_or(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n')))
-        {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b[i..].starts_with(b"/*!") || b[i..].starts_with(b"/*M!") {
-            return true;
-        }
-        if b[i..].starts_with(b"/*") {
-            i += 2;
-            while i < b.len() && !b[i..].starts_with(b"*/") {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
-            continue;
-        }
-        i += 1;
-    }
-    false
+    sqllex::tokens(sql, TransactionEngine::MySql).any(|t| t.kind == Kind::ExecComment)
 }
 
 fn scan_code_words(
@@ -2292,137 +1881,48 @@ fn scan_code_words(
     engine: TransactionEngine,
     mut visit: impl FnMut(&[u8], usize) -> bool,
 ) -> bool {
-    let mssql = engine == TransactionEngine::MsSql;
-    let b = sql.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    while i < b.len() {
-        if b[i] == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
-            i += 2;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
+    scan_code_range(sql.as_bytes(), 0, sql.len(), engine, &mut 0, &mut visit)
+}
+
+/// `scan_code_words` over `b[from..to]`. Quoted names stay VISIBLE as words, so
+/// `pg_catalog."set_config"(…)` or `[set_config](…)` cannot bypass a guard that scans
+/// for a bare word; a MySQL executable comment's body is code, so it is scanned too.
+fn scan_code_range(
+    b: &[u8],
+    from: usize,
+    to: usize,
+    engine: TransactionEngine,
+    depth: &mut usize,
+    visit: &mut impl FnMut(&[u8], usize) -> bool,
+) -> bool {
+    let b = &b[..to];
+    let mut i = from;
+    while i < to {
+        let t = sqllex::token(b, i, engine);
+        let hit = match t.kind {
+            Kind::Word => visit(&b[t.start..t.end], *depth),
+            Kind::QuotedIdent | Kind::Str if t.quote != b'\'' => {
+                let inner = sqllex::quoted_content(&b[t.start..t.end], t.quote, t.closed);
+                visit(inner.as_bytes(), *depth)
             }
-            continue;
-        }
-        if b[i] == b'#' && engine == TransactionEngine::MySql {
-            i += 1;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
+            Kind::ExecComment => {
+                let (s, e) = sqllex::exec_body(b, &t);
+                scan_code_range(b, s, e, engine, depth, visit)
             }
-            continue;
-        }
-        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            let mut comment = 1usize;
-            i += 2;
-            while i + 1 < b.len() {
-                if b[i] == b'*' && b[i + 1] == b'/' {
-                    i += 2;
-                    comment -= 1;
-                    if comment == 0 {
-                        break;
-                    }
-                    continue;
+            Kind::Punct => {
+                match b[i] {
+                    b'(' => *depth = depth.saturating_add(1),
+                    b')' => *depth = depth.saturating_sub(1),
+                    _ => {}
                 }
-                // T-SQL nests block comments.
-                if mssql && b[i] == b'/' && b[i + 1] == b'*' {
-                    i += 2;
-                    comment += 1;
-                    continue;
-                }
-                i += 1;
+                false
             }
-            if comment > 0 {
-                i = b.len();
-            }
-            continue;
+            _ => false,
+        };
+        if hit {
+            return true;
         }
-        // SQL Server `[bracket]` identifier. Kept VISIBLE like a double-quoted one, so
-        // `[set_config](…)` cannot bypass a guard that scans for a bare word.
-        if mssql && b[i] == b'[' {
-            i += 1;
-            let mut ident = Vec::new();
-            while i < b.len() {
-                if b[i] == b']' {
-                    i += 1;
-                    if i < b.len() && b[i] == b']' {
-                        ident.push(b']');
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                ident.push(b[i]);
-                i += 1;
-            }
-            if visit(&ident, depth) {
-                return true;
-            }
-            continue;
-        }
-        if b[i] == b'\'' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\'' {
-                    i += 1;
-                    if i < b.len() && b[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b[i] == b'$' && !mssql {
-            if let Some(end) = dollar_tag_end(b, i) {
-                let delim = &b[i..=end];
-                i = end + 1;
-                while i + delim.len() <= b.len() && &b[i..i + delim.len()] != delim {
-                    i += 1;
-                }
-                i = (i + delim.len()).min(b.len());
-                continue;
-            }
-        }
-        if b[i] == b'"' {
-            i += 1;
-            let mut ident = Vec::new();
-            while i < b.len() {
-                if b[i] == b'"' {
-                    i += 1;
-                    if i < b.len() && b[i] == b'"' {
-                        ident.push(b'"');
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                ident.push(b[i]);
-                i += 1;
-            }
-            if visit(&ident, depth) {
-                return true;
-            }
-            continue;
-        }
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            if visit(&b[start..i], depth) {
-                return true;
-            }
-            continue;
-        }
-        if b[i] == b'(' {
-            depth = depth.saturating_add(1);
-        } else if b[i] == b')' {
-            depth = depth.saturating_sub(1);
-        }
-        i += 1;
+        i = t.end;
     }
     false
 }
@@ -2482,161 +1982,61 @@ fn push_shape_token<'a>(out: &mut Vec<ShapeToken<'a>>, kind: ShapeTokenKind<'a>)
 }
 
 fn shape_tokens(sql: &str, engine: TransactionEngine) -> Option<Vec<ShapeToken<'_>>> {
-    let b = sql.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < b.len() {
-        let dash_comment = b[i] == b'-'
-            && i + 1 < b.len()
-            && b[i + 1] == b'-'
-            && (engine != TransactionEngine::MySql
-                || b.get(i + 2)
-                    .is_none_or(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n')));
-        if dash_comment {
-            i += 2;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if engine == TransactionEngine::MySql && b[i] == b'#' {
-            i += 1;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            let nests = engine == TransactionEngine::MsSql;
-            i += 2;
-            let mut depth = 1usize;
-            while i + 1 < b.len() {
-                if b[i] == b'*' && b[i + 1] == b'/' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    i += 2;
-                    continue;
+    shape_range(sql.as_bytes(), 0, sql.len(), engine, &mut out).then_some(out)
+}
+
+/// `shape_tokens` over `b[from..to]`; false when the token cap is reached. A MySQL
+/// executable comment's body is code to the server, so its tokens count.
+fn shape_range<'a>(
+    b: &'a [u8],
+    from: usize,
+    to: usize,
+    engine: TransactionEngine,
+    out: &mut Vec<ShapeToken<'a>>,
+) -> bool {
+    let b = &b[..to];
+    let mut i = from;
+    while i < to {
+        let t = sqllex::token(b, i, engine);
+        let kind = match t.kind {
+            Kind::Word => {
+                let w = &b[t.start..t.end];
+                // A name with `$`, `@`, `#`, a non-ASCII byte or a leading digit is never
+                // one of the keywords the shape reader looks for.
+                if w[0].is_ascii_digit()
+                    || w.iter().any(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+                {
+                    Some(ShapeTokenKind::Ident)
+                } else {
+                    Some(ShapeTokenKind::Word(w))
                 }
-                if nests && b[i] == b'/' && b[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                    continue;
+            }
+            Kind::QuotedIdent => Some(ShapeTokenKind::Ident),
+            Kind::Str if t.quote == b'"' => Some(ShapeTokenKind::Ident),
+            Kind::ExecComment => {
+                let (s, e) = sqllex::exec_body(b, &t);
+                if !shape_range(b, s, e, engine, out) {
+                    return false;
                 }
-                i += 1;
+                None
             }
-            i = (i + 2).min(b.len());
-            continue;
-        }
-        // SQL Server `[bracket]` identifier: one opaque token, `]]` escapes `]`.
-        if engine == TransactionEngine::MsSql && b[i] == b'[' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b']' {
-                    i += 1;
-                    if i < b.len() && b[i] == b']' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            if !push_shape_token(&mut out, ShapeTokenKind::Ident) {
-                return None;
-            }
-            continue;
-        }
-        if b[i] == b'\'' {
-            i += 1;
-            while i < b.len() {
-                if engine == TransactionEngine::MySql && b[i] == b'\\' && i + 1 < b.len() {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'\'' {
-                    i += 1;
-                    if i < b.len() && b[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b[i] == b'$' && engine != TransactionEngine::MsSql {
-            if let Some(end) = dollar_tag_end(b, i) {
-                let delim = &b[i..=end];
-                i = end + 1;
-                while i + delim.len() <= b.len() && &b[i..i + delim.len()] != delim {
-                    i += 1;
-                }
-                i = (i + delim.len()).min(b.len());
-                continue;
-            }
-        }
-        if b[i] == b'"'
-            || (b[i] == b'`'
-                && matches!(engine, TransactionEngine::MySql | TransactionEngine::Sqlite))
-        {
-            let quote = b[i];
-            i += 1;
-            while i < b.len() {
-                if engine == TransactionEngine::MySql && b[i] == b'\\' && i + 1 < b.len() {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == quote {
-                    i += 1;
-                    if i < b.len() && b[i] == quote {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            if !push_shape_token(&mut out, ShapeTokenKind::Ident) {
-                return None;
-            }
-            continue;
-        }
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' || b[i] >= 0x80 {
-            let start = i;
-            i += 1;
-            while i < b.len()
-                && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$') || b[i] >= 0x80)
-            {
-                i += 1;
-            }
-            let ident = &b[start..i];
-            let kind = if ident.iter().any(|c| *c == b'$' || *c >= 0x80) {
-                ShapeTokenKind::Ident
-            } else {
-                ShapeTokenKind::Word(ident)
-            };
-            if !push_shape_token(&mut out, kind) {
-                return None;
-            }
-            continue;
-        }
-        let kind = match b[i] {
-            b'(' => Some(ShapeTokenKind::Open),
-            b')' => Some(ShapeTokenKind::Close),
-            b',' => Some(ShapeTokenKind::Comma),
+            Kind::Punct => match b[i] {
+                b'(' => Some(ShapeTokenKind::Open),
+                b')' => Some(ShapeTokenKind::Close),
+                b',' => Some(ShapeTokenKind::Comma),
+                _ => None,
+            },
             _ => None,
         };
         if let Some(kind) = kind {
-            if !push_shape_token(&mut out, kind) {
-                return None;
+            if !push_shape_token(out, kind) {
+                return false;
             }
         }
-        i += 1;
+        i = t.end;
     }
-    Some(out)
+    true
 }
 
 fn shape_word(token: Option<&ShapeToken<'_>>, expected: &str) -> bool {

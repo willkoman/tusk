@@ -2345,6 +2345,103 @@ async fn conformance_postgres() {
     transaction_battery(&cfg, &eng).await;
 }
 
+/// The editor's batched cursor run (`Backend::run_editor_single`): the search
+/// path, the replaced stream's ROLLBACK, BEGIN, DECLARE and the first FETCH go
+/// as one simple query, and every exit leaves the session idle.
+#[tokio::test]
+async fn postgres_cursor_run_is_one_batch_and_leaves_the_session_idle() {
+    let Some(cfg) = pg_cfg() else {
+        eprintln!("SKIP postgres_cursor_run_is_one_batch_and_leaves_the_session_idle (set TUSK_TEST_PG_PORT)");
+        return;
+    };
+    let mut c = state(&cfg, false).await;
+    async fn run(
+        c: &mut ConnState,
+        sql: &str,
+        schema: Option<&str>,
+    ) -> Result<QueryOutcome, crate::db::AppError> {
+        let plan = crate::query_plan::plan_items(
+            crate::script::parse(sql).unwrap(),
+            c.transaction_engine(),
+            &c.transaction,
+            c.read_only,
+        )?;
+        let schema = schema.map(str::to_string);
+        let out = crate::exec_plan(c, &plan, 100, &schema, "test-owner").await;
+        if out.is_err() {
+            c.settle_failure();
+        }
+        out
+    }
+    fn rows(out: QueryOutcome) -> (Vec<Vec<Option<String>>>, bool) {
+        match out {
+            QueryOutcome::Rows { rows, done, .. } => (rows, done),
+            QueryOutcome::Exec { message } => panic!("expected rows, got {message}"),
+        }
+    }
+    for sql in [
+        "DROP SCHEMA IF EXISTS tusk_batch CASCADE",
+        "CREATE SCHEMA tusk_batch",
+        "CREATE TABLE tusk_batch.t AS SELECT g AS a FROM generate_series(1, 250) g",
+    ] {
+        run(&mut c, sql, None).await.unwrap();
+    }
+
+    // Bare `t` resolves only through the batched search path; 250 rows > one page.
+    let (page, done) = rows(
+        run(&mut c, "SELECT a FROM t ORDER BY a", Some("tusk_batch"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((page.len(), done), (100, false));
+    assert_eq!(page[0][0].as_deref(), Some("1"));
+    assert!(c.stream_owner.is_some());
+
+    // Replacing the open stream folds its ROLLBACK in; a trailing line comment
+    // must not swallow the FETCH.
+    let (page, done) = rows(
+        run(
+            &mut c,
+            "SELECT count(*) FROM t -- trailing",
+            Some("tusk_batch"),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!((page[0][0].as_deref(), done), (Some("250"), true));
+    assert!(c.stream_owner.is_none());
+
+    // The finished cursor committed: VACUUM refuses to run in a transaction block.
+    run(&mut c, "VACUUM tusk_batch.t", None).await.unwrap();
+
+    // A failing batch rolls its transaction back, also while replacing a stream.
+    rows(
+        run(&mut c, "SELECT a FROM t", Some("tusk_batch"))
+            .await
+            .unwrap(),
+    );
+    let error = run(&mut c, "SELECT nope FROM t", Some("tusk_batch"))
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("nope"), "{}", error.message);
+    run(&mut c, "VACUUM tusk_batch.t", None).await.unwrap();
+
+    // No search path asked for: RESET is part of the batch.
+    let (page, _) = rows(
+        run(&mut c, "SELECT current_setting('search_path')", None)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        !page[0][0].as_deref().unwrap().contains("tusk_batch"),
+        "{page:?}"
+    );
+
+    run(&mut c, "DROP SCHEMA tusk_batch CASCADE", None)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn conformance_mysql() {
     let Some(cfg) = mysql_cfg() else {
@@ -7387,4 +7484,221 @@ async fn monitor_battery_mssql() {
         return;
     };
     monitor_engines_battery::mssql(&cfg).await;
+}
+
+/// The servers themselves as the oracle for `sqllex` (see `safety_props::oracle`): the
+/// same adversarial scripts the embedded engines read in `cargo test`, sent whole to
+/// PostgreSQL (simple query), MySQL (multi-statement COM_QUERY) and SQL Server (one
+/// batch). Each server's statements and column names must match Tusk's reading.
+mod lexer_oracle {
+    use super::{mssql_cfg, mysql_cfg, pg_cfg};
+    use crate::driver::{connect, Backend};
+    use crate::safety_props::oracle::{agrees, render, script, tusk_reading};
+    use crate::script::TransactionEngine as E;
+    use proptest::strategy::{Strategy, ValueTree};
+    use proptest::test_runner::TestRunner;
+
+    fn cases() -> usize {
+        std::env::var("TUSK_ORACLE_CASES")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(400)
+    }
+
+    /// Render every generated script with each engine's own rules and with foreign
+    /// ones, so the server also meets lexemes it does not expect.
+    fn inputs(e: E) -> Vec<String> {
+        let mut runner = TestRunner::default();
+        let mut out = Vec::new();
+        for _ in 0..cases() {
+            let s = script().new_tree(&mut runner).unwrap().current();
+            out.push(render(&s, e));
+            out.push(render(&s, E::Postgres));
+            out.push(render(&s, E::MySql));
+            out.push(render(&s, E::Sqlite));
+        }
+        out
+    }
+
+    fn check(e: E, sql: &str, engine: &[Vec<String>], failed: bool, misses: &mut Vec<String>) {
+        let tusk = tusk_reading(sql, e);
+        let ok = if failed {
+            tusk.len() >= engine.len() && agrees(&tusk[..engine.len()], engine)
+        } else {
+            agrees(&tusk, engine)
+        };
+        if !ok {
+            misses.push(format!(
+                "{sql:?}\n  server: {engine:?}{}\n  tusk: {tusk:?}",
+                if failed { " (then an error)" } else { "" }
+            ));
+        }
+    }
+
+    fn report(engine: &str, misses: &[String]) {
+        assert!(
+            misses.is_empty(),
+            "[{engine}] {} script(s) read differently:\n{}",
+            misses.len(),
+            misses
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    async fn pg_reading(client: &tokio_postgres::Client, sql: &str) -> (Vec<Vec<String>>, bool) {
+        use tokio_postgres::SimpleQueryMessage as M;
+        match client.simple_query(sql).await {
+            // An error rolls the whole message back: nothing it held ran.
+            Err(_) => (Vec::new(), true),
+            Ok(messages) => {
+                let mut out = Vec::new();
+                for m in messages {
+                    if let M::RowDescription(cols) = m {
+                        out.push(cols.iter().map(|c| c.name().to_string()).collect());
+                    }
+                }
+                (out, false)
+            }
+        }
+    }
+
+    pub(super) async fn pg_client(cfg: &crate::db::ConnectionConfig) -> tokio_postgres::Client {
+        let (client, conn) = tokio_postgres::connect(
+            &format!(
+                "host={} port={} user={} password={} dbname={}",
+                cfg.host, cfg.port, cfg.user, cfg.password, cfg.dbname
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .expect("postgres");
+        tokio::spawn(conn);
+        client
+    }
+
+    #[tokio::test]
+    async fn postgres_reads_every_script_the_way_tusk_does() {
+        let Some(cfg) = pg_cfg() else {
+            eprintln!("SKIP postgres_reads_every_script_the_way_tusk_does (set TUSK_TEST_PG_PORT)");
+            return;
+        };
+        let client = pg_client(&cfg).await;
+        let mut misses = Vec::new();
+        for sql in inputs(E::Postgres) {
+            let (engine, failed) = pg_reading(&client, &sql).await;
+            // A failed message ran nothing, so there is nothing to compare.
+            if !failed {
+                check(E::Postgres, &sql, &engine, false, &mut misses);
+            }
+        }
+        let bs = '\u{5c}';
+        for sql in [
+            "select 1 as zq0x0q --x\r; select 2 as zq1x0q".to_string(),
+            format!("select E'{bs}'; select 9 as zq9q; --' as zq0x0q; select 2 as zq1x0q"),
+            "select 1 /* /* */ ; select 9 as zq9q; */ as zq0x0q; select 2 as zq1x0q".to_string(),
+            "select 1 as x$t$; select 2 as zq1x0q --$t$".to_string(),
+            "select $é$;$é$ as zq0x0q; select 2 as zq1x0q".to_string(),
+            format!("select '{bs}' as zq0x0q; select 2 as zq1x0q"),
+        ] {
+            let (engine, failed) = pg_reading(&client, &sql).await;
+            assert!(
+                !failed && engine.len() == 2,
+                "postgres: {sql:?} → {engine:?}"
+            );
+            check(E::Postgres, &sql, &engine, false, &mut misses);
+        }
+        report("postgres", &misses);
+    }
+
+    async fn mysql_reading(url: &str, sql: &str) -> (Vec<Vec<String>>, bool) {
+        use mysql_async::prelude::Queryable;
+        let mut conn = mysql_async::Conn::new(mysql_async::Opts::from_url(url).unwrap())
+            .await
+            .expect("mysql");
+        let mut out = Vec::new();
+        let mut failed = match conn.query_iter(sql).await {
+            Err(_) => true,
+            Ok(mut r) => loop {
+                if r.is_empty() {
+                    break r.drop_result().await.is_err();
+                }
+                let cols: Vec<String> = r
+                    .columns()
+                    .map(|c| c.iter().map(|c| c.name_str().into_owned()).collect())
+                    .unwrap_or_default();
+                match r.collect::<mysql_async::Row>().await {
+                    Ok(_) => out.push(cols),
+                    Err(_) => break true,
+                }
+            },
+        };
+        // A later statement's error is only read when the result is drained, and a
+        // dropped one surfaces on the next command; ask the session directly too.
+        if !failed {
+            failed = conn.query_drop("SELECT 1").await.is_err();
+        }
+        let _ = conn.disconnect().await;
+        (out, failed)
+    }
+
+    #[tokio::test]
+    async fn mysql_reads_every_script_the_way_tusk_does() {
+        let Some(cfg) = mysql_cfg() else {
+            eprintln!("SKIP mysql_reads_every_script_the_way_tusk_does (set TUSK_TEST_MYSQL_PORT)");
+            return;
+        };
+        let url = format!(
+            "mysql://{}:{}@{}:{}/{}",
+            cfg.user, cfg.password, cfg.host, cfg.port, cfg.dbname
+        );
+        let mut misses = Vec::new();
+        for sql in inputs(E::MySql) {
+            let (engine, failed) = mysql_reading(&url, &sql).await;
+            check(E::MySql, &sql, &engine, failed, &mut misses);
+        }
+        for sql in [
+            "select 1 --1 as zq0x0q; select 2 as zq1x0q",
+            "select 1 as zq0x0q -- x\r; select 9 as zq9q\n; select 2 as zq1x0q",
+            "select 1 as zq0x0q # x; select 9 as zq9q\n; select 2 as zq1x0q",
+            "select 1 as a$t$, 2 as zq0x0q; select 2 as zq1x0q -- $t$",
+            "select 1 as `a;``b`, 2 as zq0x0q; select 2 as zq1x0q",
+            "select 1 /*!, 3 as zq0x0q */; select 2 as zq1x0q",
+        ] {
+            let (engine, failed) = mysql_reading(&url, sql).await;
+            assert!(!failed && engine.len() == 2, "mysql: {sql:?} → {engine:?}");
+            check(E::MySql, sql, &engine, false, &mut misses);
+        }
+        report("mysql", &misses);
+    }
+
+    #[tokio::test]
+    async fn mssql_reads_every_script_the_way_tusk_does() {
+        let Some(cfg) = mssql_cfg() else {
+            eprintln!("SKIP mssql_reads_every_script_the_way_tusk_does (set TUSK_TEST_MSSQL_PORT + TUSK_TEST_MSSQL_PASSWORD)");
+            return;
+        };
+        let (Backend::MsSql(conn), _) = connect(&cfg).await.expect("mssql") else {
+            unreachable!()
+        };
+        let mut misses = Vec::new();
+        for sql in inputs(E::MsSql) {
+            let (engine, failed) = conn.oracle_result_sets(&sql).await;
+            check(E::MsSql, &sql, &engine, failed, &mut misses);
+        }
+        for sql in [
+            "select 1 as zq0x0q --x\r; select 2 as zq1x0q\n; select 3 as zq2x0q",
+            "select 1 /* /* */ ; select 9 as zq9q; */ as zq0x0q; select 2 as zq1x0q",
+            "select 1 as [a;]]b], 2 as zq0x0q; select 2 as zq1x0q",
+            "select 1 as x$t$; select 2 as zq1x0q --$t$",
+        ] {
+            let (engine, failed) = conn.oracle_result_sets(sql).await;
+            assert!(!failed, "mssql: {sql:?} → {engine:?}");
+            check(E::MsSql, sql, &engine, false, &mut misses);
+        }
+        report("mssql", &misses);
+    }
 }

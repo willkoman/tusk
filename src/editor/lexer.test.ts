@@ -69,8 +69,11 @@ describe("engine-aware lexing (parity with script.rs split_impl)", () => {
 
   it("mssql: block comments nest and $ is not a dollar quote", () => {
     expect(kinds("SELECT 1 /* a /* b */ ; */ + 2", "mssql")).toEqual(["code", "block-comment", "code"]);
-    // Everywhere else the inner `*/` ends the comment, so the `;` splits.
-    expect(stmtTexts("SELECT 1 /* a /* b */ ; */ + 2", "postgres")).toHaveLength(2);
+    // PostgreSQL and DuckDB nest them too; MySQL and SQLite end at the inner `*/`.
+    expect(stmtTexts("SELECT 1 /* a /* b */ ; */ + 2", "postgres")).toHaveLength(1);
+    expect(stmtTexts("SELECT 1 /* a /* b */ ; */ + 2", "duckdb")).toHaveLength(1);
+    expect(stmtTexts("SELECT 1 /* a /* b */ ; */ + 2", "mysql")).toHaveLength(2);
+    expect(stmtTexts("SELECT 1 /* a /* b */ ; */ + 2", "sqlite")).toHaveLength(2);
     expect(kinds("SELECT $100, $x$ not a body $x$", "mssql")).toEqual(["code"]);
     expect(kinds("SELECT $x$ body $x$", "postgres")).toContain("dollar");
   });

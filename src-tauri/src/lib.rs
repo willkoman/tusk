@@ -3,6 +3,7 @@ mod backup;
 mod crash;
 mod db;
 mod ddl;
+mod diag;
 mod driver;
 #[cfg(test)]
 mod driver_conformance;
@@ -14,15 +15,19 @@ mod profiles;
 mod query_plan;
 mod relgraph;
 mod results;
+#[cfg(test)]
+mod safety_props;
 mod script;
 mod skills;
 mod slack;
 mod sqlguard;
 mod sqlite_ddl;
+mod sqllex;
 mod ssh;
 #[cfg(test)]
 mod ssh_tests;
 mod tree;
+mod vault;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -475,21 +480,90 @@ fn validate_fetch_page(rows: &[Vec<Option<String>>]) -> Result<(), AppError> {
     db::TextBudget::check_rows(rows, db::USER_TEXT_LIMITS)
 }
 
+/// Open a backend, register it, and record in the diagnostics log how long the
+/// connect took plus two trivial round trips on the new session. Those two are the
+/// network's share of every later query: a run that takes far longer than a ping
+/// is waiting on the server or on Tusk, not on the wire. Embedded engines skip the
+/// probe. Only fixed words, flags and the server's version string are logged —
+/// never the host, user or database.
+async fn open_logged(
+    state: &AppState,
+    config: &ConnectionConfig,
+    saved_profile: bool,
+) -> Result<ConnectResult, AppError> {
+    let read_only = config.read_only;
+    let via_ssh = config.tunnelled();
+    let mut span = diag::Span::start("connect", "");
+    span.set(
+        "engine",
+        match config.driver.as_deref() {
+            Some("duckdb") => "duckdb",
+            Some("sqlite") => "sqlite",
+            Some("mysql") => "mysql",
+            Some("mssql") => "mssql",
+            _ => "postgres",
+        },
+    );
+    span.set(
+        "sslmode",
+        match config.sslmode.as_deref() {
+            Some("disable") => "disable",
+            Some("require") => "require",
+            Some("verify-full") => "verify-full",
+            Some("prefer") | None => "prefer",
+            Some(_) => "other",
+        },
+    );
+    span.set("ssh", via_ssh);
+    span.set("read_only", read_only);
+    span.set("saved_profile", saved_profile);
+    let (backend, server_version) = match driver::connect(config).await {
+        Ok(opened) => opened,
+        Err(error) => {
+            span.lap("connect");
+            span.finish(false);
+            return Err(error);
+        }
+    };
+    span.lap("connect");
+    let mut pings = Vec::new();
+    for _ in 0..2 {
+        match backend.ping().await {
+            Some(took) => pings.push(diag::ms(took)),
+            None => break,
+        }
+    }
+    if !pings.is_empty() {
+        span.set("ping_ms", pings);
+    }
+    span.set(
+        "server",
+        server_version
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect::<String>(),
+    );
+    let registered = state.register(backend, read_only);
+    if let Ok(id) = &registered {
+        span.set("conn", id.as_str());
+    }
+    span.finish(registered.is_ok());
+    Ok(ConnectResult {
+        connection_id: registered?,
+        server_version,
+        read_only,
+        via_ssh,
+    })
+}
+
 #[tauri::command]
 async fn connect(
     state: tauri::State<'_, AppState>,
     config: ConnectionConfig,
 ) -> Result<ConnectResult, AppError> {
     state.check_capacity()?;
-    let read_only = config.read_only;
-    let via_ssh = config.tunnelled();
-    let (backend, server_version) = driver::connect(&config).await?;
-    Ok(ConnectResult {
-        connection_id: state.register(backend, read_only)?,
-        server_version,
-        read_only,
-        via_ssh,
-    })
+    open_logged(&state, &config, false).await
 }
 
 #[tauri::command]
@@ -541,15 +615,7 @@ async fn connect_profile(
         path: p.path.clone(),
         ssh,
     };
-    let read_only = config.read_only;
-    let via_ssh = config.tunnelled();
-    let (backend, server_version) = driver::connect(&config).await?;
-    Ok(ConnectResult {
-        connection_id: state.register(backend, read_only)?,
-        server_version,
-        read_only,
-        via_ssh,
-    })
+    open_logged(&state, &config, true).await
 }
 
 /// Point the backend's "active connection" at the one the workbench has focused.
@@ -651,15 +717,23 @@ async fn run_query(
     search_path: Option<String>,
 ) -> Result<QueryResult, AppError> {
     validate_transaction_owner(&owner_id)?;
+    let mut span = diag::Span::start("run_query", &connection_id);
+    span.set("sql_bytes", sql.len());
     let conn = state.get(&connection_id)?;
     let mut c = lock_conn(&conn).await?;
+    // Time spent waiting for another command on this connection (a metadata read,
+    // server lint, a page fetch) to let go of the session.
+    span.lap("lock");
     // A run takes over the single result stream (exec_plan closes the old cursor
     // and clears `stream_owner`), so only the manual-transaction owner gate applies
     // here — otherwise one tab's unfinished page would lock every other tab out.
     c.require_transaction_owner(&owner_id)?;
+    let reopened = c.backend.is_closed();
     ensure_alive(&mut c)
         .await
         .map_err(|error| error.with_transaction(c.transaction.clone()))?;
+    span.lap("alive");
+    span.set("reopened", reopened);
     validate_sql_size(&sql).map_err(|error| error.with_transaction(c.transaction.clone()))?;
     let page = checked_page_size(page_size)
         .map_err(|error| error.with_transaction(c.transaction.clone()))?;
@@ -675,6 +749,22 @@ async fn run_query(
             transaction: c.transaction.clone(),
         });
     };
+    span.lap("plan");
+    span.set("statements", plan.items.len());
+    span.set(
+        "path",
+        match plan.path {
+            query_plan::Path::Single { cursorable: true } => "cursor",
+            query_plan::Path::Single { cursorable: false } => "single",
+            query_plan::Path::AtomicScript => "script",
+            query_plan::Path::Sequence => "sequence",
+        },
+    );
+    if let Some(script::Item::Sql(first)) = plan.items.first() {
+        let word = script::first_word_for(first, c.transaction_engine());
+        span.set("statement", diag::statement_kind(&word));
+    }
+    span.set("in_transaction", c.transaction.owns_session());
     // Arm cancellation so the Run button can interrupt this query (Postgres CancelRequest)
     // by re-clicking. Armed after ensure_alive so the handle matches the live backend; the
     // handle lives outside the per-connection lock we hold here so `cancel_operation` reaches it.
@@ -708,6 +798,33 @@ async fn run_query(
             _ => Err(e.with_transaction(c.transaction.clone())),
         },
     };
+    // Server + network + decoding the first page; everything before it was local.
+    span.lap("exec");
+    match &out {
+        Ok(QueryResult {
+            outcome:
+                QueryOutcome::Rows {
+                    columns,
+                    rows,
+                    done,
+                    ..
+                },
+            ..
+        }) => {
+            span.set("rows", rows.len());
+            span.set("columns", columns.len());
+            span.set("done", *done);
+            let bytes: usize = rows
+                .iter()
+                .flatten()
+                .map(|cell| cell.as_ref().map_or(0, String::len))
+                .sum();
+            span.set("cell_bytes", bytes);
+        }
+        Ok(_) => {}
+        Err(error) => span.set("cancelled", error.cancelled == Some(true)),
+    }
+    span.finish(out.is_ok());
     drop(c);
     drop(cancel_registration);
     out
@@ -723,11 +840,18 @@ async fn exec_plan(
     owner: &str,
 ) -> Result<QueryOutcome, AppError> {
     let manual = c.transaction.owns_session();
-    c.backend.close_stream(manual).await?;
-    c.stream_owner = None;
-    if plan.apply_search_path {
-        c.backend.apply_search_path(search_path).await?;
+    let search = plan.apply_search_path.then_some(search_path);
+    // A plain single statement ends the old stream and applies the search path
+    // inside `run_editor_single`, which batches both into a PostgreSQL cursor run.
+    let plain_single =
+        matches!(plan.path, query_plan::Path::Single { .. }) && plan.actions[0].is_none();
+    if !plain_single {
+        c.backend.close_stream(manual).await?;
+        if let Some(schema) = search {
+            c.backend.apply_search_path(schema).await?;
+        }
     }
+    c.stream_owner = None;
 
     // A single plain statement runs interactively (streaming result grid).
     if let query_plan::Path::Single { cursorable } = plan.path {
@@ -753,12 +877,16 @@ async fn exec_plan(
             };
             c.apply_transaction_action(action, owner);
             out
-        } else if c.transaction.owns_session() {
-            c.backend
-                .run_manual_single(trimmed, page, cursorable, c.transaction.mode)
-                .await?
         } else {
-            c.backend.run_single(trimmed, page, cursorable).await?
+            c.backend
+                .run_editor_single(
+                    trimmed,
+                    page,
+                    cursorable,
+                    manual.then_some(c.transaction.mode),
+                    search,
+                )
+                .await?
         };
         if let QueryOutcome::Rows { columns, rows, .. } = &out {
             if let Err(e) = validate_result_page(columns, rows) {
@@ -825,8 +953,10 @@ async fn fetch_more(
     page_size: Option<u32>,
 ) -> Result<FetchResponse, AppError> {
     validate_transaction_owner(&owner_id)?;
+    let mut span = diag::Span::start("fetch_more", &connection_id);
     let conn = state.get(&connection_id)?;
     let mut c = lock_conn(&conn).await?;
+    span.lap("lock");
     c.require_owner(&owner_id)?;
     let was_streaming = c.backend.cursor_open();
     ensure_alive(&mut c)
@@ -869,6 +999,12 @@ async fn fetch_more(
         )
         .map_err(|error| error.with_transaction(c.transaction.clone()))?;
     let result = c.backend.fetch_page(page).await;
+    span.lap("exec");
+    if let Ok(page) = &result {
+        span.set("rows", page.rows.len());
+        span.set("done", page.done);
+    }
+    span.finish(result.is_ok());
     let result = match result {
         Ok(page) => {
             if let Err(e) = validate_fetch_page(&page.rows) {
@@ -987,116 +1123,52 @@ fn is_prepareable(sql: &str) -> bool {
 /// scanning OUTSIDE strings/comments/quoted idents/dollar bodies so lookalikes
 /// such as `'a:b'`, `::casts`, and `'%s'` don't trigger it.
 fn has_bind_params(sql: &str) -> bool {
+    use crate::sqllex::{self, Kind};
     let b = sql.as_bytes();
     let n = b.len();
-    let mut i = 0usize;
-    while i < n {
-        let c = b[i];
-        // skip line comment
-        if c == b'-' && i + 1 < n && b[i + 1] == b'-' {
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
+    let byte = |k: usize| b.get(k).copied().unwrap_or(b' ');
+    // `validate_sql` PREPAREs on PostgreSQL only, so this reads PostgreSQL's lexis.
+    for t in sqllex::tokens(sql, crate::script::TransactionEngine::Postgres) {
+        if t.kind != Kind::Punct {
             continue;
         }
-        // skip block comment
-        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(n);
-            continue;
-        }
-        // skip quoted regions
-        if c == b'\'' || c == b'"' {
-            let q = c;
-            i += 1;
-            while i < n {
-                if b[i] == q {
-                    if i + 1 < n && b[i + 1] == q {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if c == b'$' {
-            if i + 1 < n && b[i + 1].is_ascii_digit() {
-                return true; // $1-style
-            }
-            // dollar-quoted body — skip to the closing tag
-            if let Some(tag_end) = dollar_tag_end(b, i) {
-                let tag = &b[i..tag_end];
-                let mut j = tag_end;
-                while j + tag.len() <= n {
-                    if &b[j..j + tag.len()] == tag {
-                        i = j + tag.len();
-                        break;
-                    }
-                    j += 1;
-                }
-                if j + tag.len() > n {
-                    return false;
-                } // unterminated — nothing further to find
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b':' {
+        let i = t.start;
+        let (prev, next) = (if i > 0 { b[i - 1] } else { b' ' }, byte(i + 1));
+        match b[i] {
+            b'$' if next.is_ascii_digit() => return true, // $1-style
             // `::cast` is two colons; word-adjacent colons aren't params either.
-            let prev = if i > 0 { b[i - 1] } else { b' ' };
-            let next = if i + 1 < n { b[i + 1] } else { b' ' };
-            if next == b':' || prev == b':' {
-                i += 2.min(n - i);
-                continue;
-            }
-            if (next.is_ascii_alphabetic() || next == b'_')
+            b':' if next != b':'
+                && prev != b':'
+                && (next.is_ascii_alphabetic() || next == b'_')
                 && !(prev.is_ascii_alphanumeric()
                     || prev == b'_'
                     || prev == b'"'
                     || prev == b'\''
-                    || prev == b']')
+                    || prev == b']') =>
             {
                 return true; // :name-style
             }
-        }
-        if c == b'%' && i + 1 < n && b[i + 1] == b's' {
-            let prev = if i > 0 { b[i - 1] } else { b' ' };
-            let next = if i + 2 < n { b[i + 2] } else { b' ' };
-            // Match the frontend scanner: `%%s` is escaped, `a%s` is compact
-            // modulo, and `%sfoo` is an identifier lookalike.
-            let adjacent_prev = prev.is_ascii_alphanumeric()
-                || prev == b'_'
-                || prev == b'"'
-                || prev == b'\''
-                || prev == b']'
-                || prev == b')';
-            if prev != b'%' && !adjacent_prev && !(next.is_ascii_alphanumeric() || next == b'_') {
-                return true;
+            b'%' if next == b's' && i + 1 < n => {
+                let after = byte(i + 2);
+                // Match the frontend scanner: `%%s` is escaped, `a%s` is compact
+                // modulo, and `%sfoo` is an identifier lookalike.
+                let adjacent_prev = prev.is_ascii_alphanumeric()
+                    || prev == b'_'
+                    || prev == b'"'
+                    || prev == b'\''
+                    || prev == b']'
+                    || prev == b')';
+                if prev != b'%'
+                    && !adjacent_prev
+                    && !(after.is_ascii_alphanumeric() || after == b'_')
+                {
+                    return true;
+                }
             }
-            i += 2;
-            continue;
+            _ => {}
         }
-        i += 1;
     }
     false
-}
-
-/// `$tag$` opener at `b[i]` → byte offset just past the closing `$` of the tag,
-/// or None when this `$` doesn't open a dollar-quote (mirrors script.rs lexing).
-fn dollar_tag_end(b: &[u8], i: usize) -> Option<usize> {
-    let n = b.len();
-    let mut j = i + 1;
-    while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-        j += 1;
-    }
-    (j < n && b[j] == b'$').then_some(j + 1)
 }
 
 #[cfg(test)]
@@ -1491,8 +1563,11 @@ async fn validate_sql(
     search_path: Option<String>,
 ) -> Result<Vec<StmtDiag>, AppError> {
     validate_sql_size(&sql)?;
+    let mut span = diag::Span::start("validate_sql", &connection_id);
+    span.set("sql_bytes", sql.len());
     let conn = state.get(&connection_id)?;
     let mut c = lock_conn(&conn).await?;
+    span.lap("lock");
     ensure_alive(&mut c).await?;
     c.require_idle("SQL validation")?;
     c.backend.rollback_cursor().await;
@@ -1520,6 +1595,9 @@ async fn validate_sql(
             Err(e) => diags.push(db_error_diag(&e, prefix_chars, i)),
         }
     }
+    span.lap("exec");
+    span.set("statements", items.len());
+    span.finish(true);
     Ok(diags)
 }
 
@@ -1528,12 +1606,18 @@ async fn list_schema(
     state: tauri::State<'_, AppState>,
     connection_id: String,
 ) -> Result<Vec<tree::TableInfo>, AppError> {
+    let mut span = diag::Span::start("list_schema", &connection_id);
     let conn = state.get(&connection_id)?;
     let mut c = lock_conn(&conn).await?;
+    span.lap("lock");
     ensure_alive(&mut c).await?;
     c.require_idle("schema metadata")?;
     c.backend.rollback_cursor().await;
-    c.backend.list_tables().await
+    span.lap("prepare");
+    let out = c.backend.list_tables().await;
+    span.lap("exec");
+    span.finish(out.is_ok());
+    out
 }
 
 #[tauri::command]
@@ -1541,12 +1625,18 @@ async fn db_tree(
     state: tauri::State<'_, AppState>,
     connection_id: String,
 ) -> Result<tree::DbTree, AppError> {
+    let mut span = diag::Span::start("db_tree", &connection_id);
     let conn = state.get(&connection_id)?;
     let mut c = lock_conn(&conn).await?;
+    span.lap("lock");
     ensure_alive(&mut c).await?;
     c.require_idle("database metadata")?;
     c.backend.rollback_cursor().await;
-    c.backend.build_tree().await
+    span.lap("prepare");
+    let out = c.backend.build_tree().await;
+    span.lap("exec");
+    span.finish(out.is_ok());
+    out
 }
 
 #[tauri::command]
@@ -1556,12 +1646,18 @@ async fn table_detail(
     schema: String,
     name: String,
 ) -> Result<tree::RelationDetail, AppError> {
+    let mut span = diag::Span::start("table_detail", &connection_id);
     let conn = state.get(&connection_id)?;
     let mut c = lock_conn(&conn).await?;
+    span.lap("lock");
     ensure_alive(&mut c).await?;
     c.require_idle("relation metadata")?;
     c.backend.rollback_cursor().await;
-    c.backend.table_detail(&schema, &name).await
+    span.lap("prepare");
+    let out = c.backend.table_detail(&schema, &name).await;
+    span.lap("exec");
+    span.finish(out.is_ok());
+    out
 }
 
 /// A handful of sample rows from a relation, for the AI assistant's context (so it can
@@ -2224,79 +2320,134 @@ async fn atomic_write(path: std::path::PathBuf, bytes: Vec<u8>) -> Result<(), Ap
     .map_err(|e| AppError::new(format!("file write task failed: {e}")))?
 }
 
-/// Query-history storage: one JSON file per connection under
-/// `<app-config>/history/`. File-backed (not localStorage) so history survives
-/// WebView profile resets; the frontend treats failures as "no history" and
-/// never blocks query execution on these.
-fn history_path(app: &tauri::AppHandle, conn_key: &str) -> Result<std::path::PathBuf, AppError> {
+/// Query-history storage: one file per connection under `<app-config>/history/`,
+/// encrypted at rest (`vault.rs`: AES-256-GCM, key in the OS keychain). The
+/// frontend only ever sees JSON. File-backed (not localStorage) so history
+/// survives WebView profile resets; the frontend treats failures as "no history"
+/// and never blocks query execution on these.
+///
+/// **A sealed file is `<stem>.hist`, never the `<stem>.json` earlier versions
+/// wrote.** An older Tusk reading a sealed `.json` would take it for a corrupt
+/// file, start empty, and overwrite it on its next save — so a downgrade, or the
+/// installed release running beside a dev build, would destroy the history. With
+/// its own name an older version simply does not see the sealed file and writes a
+/// fresh plaintext `.json`; the next load here merges that in and removes it.
+fn history_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, AppError> {
     use tauri::Manager;
-    let dir = app
+    Ok(app
         .path()
         .app_config_dir()
         .map_err(|e| AppError::new(e.to_string()))?
-        .join("history");
+        .join("history"))
+}
+
+const HISTORY_SEALED_EXT: &str = "hist";
+const HISTORY_PLAIN_EXT: &str = "json";
+
+/// The file stems one connection key maps to: the current one (sanitized key plus
+/// a stable FNV-1a suffix, so punctuation-heavy keys cannot collide) and, for a
+/// short key, the unhashed stem the earliest versions used.
+fn history_stems(conn_key: &str) -> Result<Vec<String>, AppError> {
     if conn_key.is_empty() || conn_key.len() > 10_000 {
         return Err(AppError::new("invalid history connection key"));
     }
-    let safe: String = conn_key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(80)
-        .collect();
-    // Stable FNV-1a suffix prevents different punctuation-heavy keys from mapping
-    // to the same sanitized filename.
+    let safe = |limit: usize| -> String {
+        conn_key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(limit)
+            .collect()
+    };
     let hash = conn_key
         .as_bytes()
         .iter()
         .fold(0xcbf29ce484222325u64, |h, b| {
             (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
         });
-    Ok(dir.join(format!("{safe}-{hash:016x}.json")))
-}
-
-fn legacy_history_path(
-    app: &tauri::AppHandle,
-    conn_key: &str,
-) -> Result<std::path::PathBuf, AppError> {
-    use tauri::Manager;
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| AppError::new(e.to_string()))?
-        .join("history");
-    let safe: String = conn_key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    Ok(dir.join(format!("{safe}.json")))
-}
-
-#[tauri::command]
-async fn load_history(app: tauri::AppHandle, conn_key: String) -> Result<String, AppError> {
-    let mut path = history_path(&app, &conn_key)?;
-    if !path.exists() {
-        if conn_key.len() > 180 {
-            return Ok("[]".into());
-        }
-        let legacy = legacy_history_path(&app, &conn_key)?;
-        if !legacy.exists() {
-            return Ok("[]".into());
-        }
-        path = legacy;
+    let mut stems = vec![format!("{}-{hash:016x}", safe(80))];
+    if conn_key.len() <= 180 {
+        stems.push(safe(usize::MAX));
     }
-    read_utf8_bounded(&path, MAX_HISTORY_BYTES, "history file").await
+    Ok(stems)
+}
+
+/// Every file that can hold a key's history, the authoritative one first: the
+/// sealed file of the current stem, then plaintext and legacy leftovers.
+fn history_files(
+    dir: &std::path::Path,
+    conn_key: &str,
+) -> Result<Vec<std::path::PathBuf>, AppError> {
+    let stems = history_stems(conn_key)?;
+    let mut files = Vec::with_capacity(stems.len() * 2);
+    for ext in [HISTORY_SEALED_EXT, HISTORY_PLAIN_EXT] {
+        for stem in &stems {
+            files.push(dir.join(format!("{stem}.{ext}")));
+        }
+    }
+    // [current.hist, legacy.hist, current.json, legacy.json] → sealed files first,
+    // and within each kind the current stem first.
+    Ok(files)
+}
+
+/// Serializes every read-modify-write of a history file, so the startup pass that
+/// seals old plaintext files cannot overwrite a save that landed in between.
+static HISTORY_IO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A history failure worth seeing in a diagnostics report. The reason is logged
+/// only as a fixed word: error text can quote paths.
+fn history_note(what: &str) {
+    let mut fields = serde_json::Map::new();
+    fields.insert("what".into(), what.into());
+    diag::event("history", fields);
+}
+
+/// Read a history file as JSON text plus whether it was encrypted on disk.
+async fn read_history_file(
+    path: &std::path::Path,
+    label: &str,
+) -> Result<(String, bool), AppError> {
+    let text = read_utf8_bounded(path, vault::sealed_len(MAX_HISTORY_BYTES), label).await?;
+    if !vault::is_sealed(&text) {
+        if text.len() > MAX_HISTORY_BYTES {
+            return Err(AppError::new(format!(
+                "{label} exceeds the {MAX_HISTORY_BYTES}-byte limit"
+            )));
+        }
+        return Ok((text, false));
+    }
+    let plain = tokio::task::spawn_blocking(move || {
+        let key = vault::key()?;
+        vault::open(&key, &text)
+    })
+    .await
+    .map_err(|e| AppError::new(format!("history task failed: {e}")))??;
+    let json = String::from_utf8(plain)
+        .map_err(|_| AppError::new(format!("{label} is not valid UTF-8")))?;
+    Ok((json, true))
+}
+
+/// Encrypt and durably replace a history file. Never falls back to plaintext: with
+/// no keychain this fails and the frontend keeps the session's history in memory.
+async fn write_history_file(path: std::path::PathBuf, json: &str) -> Result<(), AppError> {
+    let plain = json.as_bytes().to_vec();
+    let sealed = tokio::task::spawn_blocking(move || {
+        let key = vault::key()?;
+        vault::seal(&key, &plain)
+    })
+    .await
+    .map_err(|e| AppError::new(format!("history task failed: {e}")))??;
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|e| AppError::new(e.to_string()))?;
+    }
+    atomic_write(path, sealed.into_bytes()).await
 }
 
 fn validate_history_json(json: &str) -> Result<(), AppError> {
@@ -2308,25 +2459,154 @@ fn validate_history_json(json: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Join history arrays into one, newest first. The first part wins a duplicate
+/// `id`; entries are ordered by `ts`, and the oldest are dropped until the result
+/// fits the size limit. One part is returned exactly as it was.
+fn merge_history(parts: &[String]) -> Result<String, AppError> {
+    if let [only] = parts {
+        return Ok(only.clone());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for part in parts {
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(part)
+            .map_err(|e| AppError::new(format!("history is not valid JSON: {e}")))?;
+        for entry in parsed {
+            let fresh = match entry.get("id").and_then(|id| id.as_str()) {
+                Some(id) => seen.insert(id.to_string()),
+                None => true,
+            };
+            if fresh {
+                entries.push(entry);
+            }
+        }
+    }
+    let ts = |entry: &serde_json::Value| entry.get("ts").and_then(|t| t.as_f64()).unwrap_or(0.0);
+    entries.sort_by(|a, b| ts(b).total_cmp(&ts(a)));
+    loop {
+        let json = serde_json::to_string(&entries)
+            .map_err(|e| AppError::new(format!("history could not be written: {e}")))?;
+        if json.len() <= MAX_HISTORY_BYTES || entries.is_empty() {
+            return Ok(json);
+        }
+        // Rare (two near-limit files): drop the oldest tenth and try again.
+        let keep = entries.len() - entries.len().div_ceil(10);
+        entries.truncate(keep);
+    }
+}
+
+/// Read one key's history from every file that can hold it and fold the result
+/// into the sealed file: a plaintext file (written by an earlier version, or by one
+/// running beside this one) is merged in and then removed. Returns the JSON and the
+/// files it was read from. Call with `HISTORY_IO` held.
+///
+/// A sealed file that cannot be opened is an error and nothing is touched. When the
+/// merged result cannot be sealed (no keychain) the plaintext files stay where they
+/// are and the history still loads.
+async fn load_history_in(
+    dir: &std::path::Path,
+    conn_key: &str,
+) -> Result<(String, Vec<std::path::PathBuf>), AppError> {
+    let files = history_files(dir, conn_key)?;
+    let mut parts = Vec::new();
+    let mut read = Vec::new();
+    let mut plaintext = false;
+    for path in &files {
+        if !tokio::fs::try_exists(path).await.unwrap_or(false) {
+            continue;
+        }
+        let sealed_name = path
+            .extension()
+            .is_some_and(|ext| ext == HISTORY_SEALED_EXT);
+        match read_history_file(path, "history file").await {
+            Ok((json, _)) if validate_history_json(&json).is_ok() => {
+                plaintext |= !sealed_name;
+                parts.push(json);
+                read.push(path.clone());
+            }
+            // A sealed file is the record: never carry on past one that will not open.
+            Ok(_) | Err(_) if !sealed_name => continue,
+            Ok(_) => return Err(AppError::new("history file is not a JSON array")),
+            Err(error) => return Err(error),
+        }
+    }
+    if parts.is_empty() {
+        return Ok(("[]".into(), read));
+    }
+    let json = merge_history(&parts)?;
+    let primary = &files[0];
+    if plaintext || read.first() != Some(primary) || read.len() > 1 {
+        match write_history_file(primary.clone(), &json).await {
+            Ok(()) => {
+                for path in read.iter().filter(|path| *path != primary) {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+            }
+            Err(_) => history_note("seal_on_load_failed"),
+        }
+    }
+    Ok((json, read))
+}
+
 #[tauri::command]
-async fn save_history(
-    app: tauri::AppHandle,
-    conn_key: String,
-    json: String,
+async fn load_history(app: tauri::AppHandle, conn_key: String) -> Result<String, AppError> {
+    let dir = history_dir(&app)?;
+    let _io = HISTORY_IO.lock().await;
+    Ok(load_history_in(&dir, &conn_key).await?.0)
+}
+
+async fn save_history_in(
+    dir: &std::path::Path,
+    conn_key: &str,
+    json: &str,
 ) -> Result<(), AppError> {
     if json.len() > MAX_HISTORY_BYTES {
         return Err(AppError::new(format!(
             "history exceeds the {MAX_HISTORY_BYTES}-byte limit"
         )));
     }
-    validate_history_json(&json)?;
-    let path = history_path(&app, &conn_key)?;
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(|e| AppError::new(e.to_string()))?;
+    validate_history_json(json)?;
+    let primary = history_files(dir, conn_key)?.swap_remove(0);
+    write_history_file(primary, json).await
+}
+
+#[tauri::command]
+async fn save_history(
+    app: tauri::AppHandle,
+    conn_key: String,
+    json: String,
+) -> Result<(), AppError> {
+    let dir = history_dir(&app)?;
+    let _io = HISTORY_IO.lock().await;
+    let saved = save_history_in(&dir, &conn_key, &json).await;
+    if saved.is_err() {
+        history_note("save_failed");
     }
-    atomic_write(path, json.into_bytes()).await
+    saved
+}
+
+async fn migrate_history_in(
+    dir: &std::path::Path,
+    from_key: &str,
+    to_key: &str,
+) -> Result<String, AppError> {
+    // New-key state is authoritative, including an intentionally cleared `[]`.
+    let (target, target_files) = load_history_in(dir, to_key).await?;
+    if !target_files.is_empty() {
+        return Ok(target);
+    }
+    let (json, sources) = load_history_in(dir, from_key).await?;
+    if sources.is_empty() {
+        return Ok("[]".into());
+    }
+    save_history_in(dir, to_key, &json).await?;
+    // Delete only after the new file is durable. Failure leaves a harmless
+    // duplicate; target existence prevents future resurrection. `load_history_in`
+    // may already have folded the sources into the old key's sealed file.
+    for path in history_files(dir, from_key)? {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    Ok(json)
 }
 
 #[tauri::command]
@@ -2335,38 +2615,409 @@ async fn migrate_history(
     from_key: String,
     to_key: String,
 ) -> Result<String, AppError> {
-    let target = history_path(&app, &to_key)?;
-    // New-key state is authoritative, including an intentionally cleared `[]`.
-    if target.exists() {
-        let json = read_utf8_bounded(&target, MAX_HISTORY_BYTES, "history file").await?;
-        validate_history_json(&json)?;
-        return Ok(json);
+    let dir = history_dir(&app)?;
+    let _io = HISTORY_IO.lock().await;
+    migrate_history_in(&dir, &from_key, &to_key).await
+}
+
+/// Seal every plaintext history file left by an earlier version: `X.json` is
+/// merged into `X.hist` and removed. Runs once at startup in the background; the
+/// files of connections that are never reopened would otherwise stay readable
+/// forever. Stops at the first failure to seal (no keychain).
+async fn seal_legacy_history(dir: std::path::PathBuf) {
+    const MAX_FILES: usize = 10_000;
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+        return;
+    };
+    let mut paths = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let regular = entry.file_type().await.is_ok_and(|kind| kind.is_file());
+        if regular && path.extension().is_some_and(|ext| ext == HISTORY_PLAIN_EXT) {
+            paths.push(path);
+            if paths.len() >= MAX_FILES {
+                break;
+            }
+        }
+    }
+    let mut sealed = 0u32;
+    for plain in paths {
+        let _io = HISTORY_IO.lock().await;
+        let Ok((json, false)) = read_history_file(&plain, "history file").await else {
+            continue;
+        };
+        // Only what Tusk itself would have written; anything else is left alone.
+        if validate_history_json(&json).is_err() {
+            continue;
+        }
+        let target = plain.with_extension(HISTORY_SEALED_EXT);
+        let mut parts = Vec::new();
+        if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+            match read_history_file(&target, "history file").await {
+                Ok((existing, _)) if validate_history_json(&existing).is_ok() => {
+                    parts.push(existing)
+                }
+                // An unreadable sealed sibling: leave both files exactly as they are.
+                _ => continue,
+            }
+        }
+        parts.push(json);
+        let Ok(merged) = merge_history(&parts) else {
+            continue;
+        };
+        if write_history_file(target, &merged).await.is_err() {
+            history_note("seal_at_startup_failed");
+            break;
+        }
+        let _ = tokio::fs::remove_file(&plain).await;
+        sealed += 1;
+    }
+    if sealed > 0 {
+        let mut fields = serde_json::Map::new();
+        fields.insert("what".into(), "sealed_at_startup".into());
+        fields.insert("files".into(), sealed.into());
+        diag::event("history", fields);
+    }
+}
+
+#[cfg(test)]
+mod history_file_tests {
+    use super::*;
+
+    fn entry(id: &str, ts: u64, sql: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","sql":"{sql}","ts":{ts},"durationMs":2,"status":"ok","rows":null,"error":null,"schema":null}}"#
+        )
+    }
+    fn ids(json: &str) -> Vec<String> {
+        serde_json::from_str::<Vec<serde_json::Value>>(json)
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
-    let hashed_source = history_path(&app, &from_key)?;
-    let legacy_source = (from_key.len() <= 180)
-        .then(|| legacy_history_path(&app, &from_key))
-        .transpose()?;
-    let source = if hashed_source.exists() {
-        Some(hashed_source)
-    } else {
-        legacy_source.filter(|p| p.exists())
-    };
-    let Some(source) = source else {
-        return Ok("[]".into());
-    };
-    let json = read_utf8_bounded(&source, MAX_HISTORY_BYTES, "legacy history file").await?;
-    validate_history_json(&json)?;
-    if let Some(dir) = target.parent() {
-        tokio::fs::create_dir_all(dir)
+    #[tokio::test]
+    async fn history_is_saved_sealed_under_its_own_name_and_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = format!("[{}]", entry("1", 1, "ALTER ROLE app PASSWORD 'hunter2'"));
+        save_history_in(dir.path(), "profile:abc", &json)
             .await
-            .map_err(|e| AppError::new(e.to_string()))?;
+            .unwrap();
+        let files = names(dir.path());
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].ends_with(".hist"), "{files:?}");
+        let on_disk = std::fs::read_to_string(dir.path().join(&files[0])).unwrap();
+        assert!(vault::is_sealed(&on_disk));
+        assert!(!on_disk.contains("hunter2") && !on_disk.contains("ALTER"));
+        assert_eq!(
+            load_history_in(dir.path(), "profile:abc").await.unwrap().0,
+            json
+        );
+        assert_eq!(
+            load_history_in(dir.path(), "profile:other")
+                .await
+                .unwrap()
+                .0,
+            "[]"
+        );
+
+        // A sealed file that will not open is an error, never a silent empty history.
+        std::fs::write(dir.path().join(&files[0]), format!("{}AAAA", vault::MARKER)).unwrap();
+        assert!(load_history_in(dir.path(), "profile:abc").await.is_err());
+        assert!(save_history_in(dir.path(), "k", "{}").await.is_err());
+        assert!(save_history_in(dir.path(), "", "[]").await.is_err());
     }
-    atomic_write(target, json.as_bytes().to_vec()).await?;
-    // Delete only after the new file is durable and validated. Failure leaves a
-    // harmless duplicate; target existence prevents future resurrection.
-    let _ = tokio::fs::remove_file(source).await;
-    Ok(json)
+
+    #[tokio::test]
+    async fn plaintext_from_another_version_is_merged_in_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "profile:abc";
+        let files = history_files(dir.path(), key).unwrap();
+        // An earlier version left plaintext under the current stem.
+        std::fs::write(&files[2], format!("[{}]", entry("old", 10, "SELECT 1"))).unwrap();
+        let (json, _) = load_history_in(dir.path(), key).await.unwrap();
+        assert_eq!(ids(&json), ["old"]);
+        assert_eq!(names(dir.path()).len(), 1);
+        assert!(vault::is_sealed(
+            &std::fs::read_to_string(&files[0]).unwrap()
+        ));
+
+        // An older version running beside this one cannot see the sealed file and
+        // writes a fresh plaintext one: nothing is lost, the two are joined.
+        std::fs::write(
+            &files[2],
+            format!(
+                "[{},{}]",
+                entry("newer", 30, "SELECT 3"),
+                entry("old", 10, "stale copy")
+            ),
+        )
+        .unwrap();
+        let (json, _) = load_history_in(dir.path(), key).await.unwrap();
+        assert_eq!(ids(&json), ["newer", "old"]);
+        // The sealed copy of a duplicated id wins.
+        assert!(json.contains("SELECT 1") && !json.contains("stale copy"));
+        assert_eq!(names(dir.path()).len(), 1);
+
+        // The earliest unhashed file name is folded in the same way.
+        std::fs::write(&files[3], format!("[{}]", entry("legacy", 20, "SELECT 2"))).unwrap();
+        let (json, _) = load_history_in(dir.path(), key).await.unwrap();
+        assert_eq!(ids(&json), ["newer", "legacy", "old"]);
+        assert_eq!(names(dir.path()).len(), 1);
+
+        // Plaintext that is not a history array is left alone and ignored.
+        std::fs::write(&files[2], r#"{"not":"history"}"#).unwrap();
+        let (json, _) = load_history_in(dir.path(), key).await.unwrap();
+        assert_eq!(ids(&json), ["newer", "legacy", "old"]);
+        assert_eq!(
+            std::fs::read_to_string(&files[2]).unwrap(),
+            r#"{"not":"history"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_pass_seals_plaintext_and_leaves_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("old-0123.json");
+        let foreign = dir.path().join("notes.json");
+        let other = dir.path().join("readme.txt");
+        let history = format!("[{}]", entry("a", 5, "SELECT secret"));
+        std::fs::write(&plain, &history).unwrap();
+        std::fs::write(&foreign, r#"{"not":"history"}"#).unwrap();
+        std::fs::write(&other, &history).unwrap();
+
+        seal_legacy_history(dir.path().to_path_buf()).await;
+        assert_eq!(
+            names(dir.path()),
+            ["notes.json", "old-0123.hist", "readme.txt"]
+        );
+        let sealed_path = dir.path().join("old-0123.hist");
+        let sealed = std::fs::read_to_string(&sealed_path).unwrap();
+        assert!(vault::is_sealed(&sealed) && !sealed.contains("secret"));
+        assert_eq!(
+            read_history_file(&sealed_path, "history file")
+                .await
+                .unwrap(),
+            (history.clone(), true)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            r#"{"not":"history"}"#
+        );
+
+        // A later plaintext sibling is merged into the sealed file, not swapped for it.
+        std::fs::write(&plain, format!("[{}]", entry("b", 9, "SELECT 2"))).unwrap();
+        seal_legacy_history(dir.path().to_path_buf()).await;
+        let (merged, _) = read_history_file(&sealed_path, "history file")
+            .await
+            .unwrap();
+        assert_eq!(ids(&merged), ["b", "a"]);
+        assert!(!plain.exists());
+
+        // An unreadable sealed sibling: both files stay exactly as they are.
+        std::fs::write(&sealed_path, format!("{}AAAA", vault::MARKER)).unwrap();
+        std::fs::write(&plain, &history).unwrap();
+        seal_legacy_history(dir.path().to_path_buf()).await;
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), history);
+        seal_legacy_history(dir.path().join("missing")).await;
+    }
+
+    #[tokio::test]
+    async fn migration_keeps_the_new_key_authoritative_and_moves_the_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = format!("[{}]", entry("o", 1, "SELECT 1"));
+        save_history_in(dir.path(), "old-key", &old).await.unwrap();
+        assert_eq!(
+            migrate_history_in(dir.path(), "old-key", "new-key")
+                .await
+                .unwrap(),
+            old
+        );
+        assert_eq!(load_history_in(dir.path(), "new-key").await.unwrap().0, old);
+        assert_eq!(
+            load_history_in(dir.path(), "old-key").await.unwrap().0,
+            "[]"
+        );
+        assert_eq!(names(dir.path()).len(), 1);
+
+        // A deliberately cleared new key is not refilled from the old one.
+        save_history_in(dir.path(), "new-key", "[]").await.unwrap();
+        save_history_in(dir.path(), "old-key", &old).await.unwrap();
+        assert_eq!(
+            migrate_history_in(dir.path(), "old-key", "new-key")
+                .await
+                .unwrap(),
+            "[]"
+        );
+        assert_eq!(
+            migrate_history_in(dir.path(), "none", "also-none")
+                .await
+                .unwrap(),
+            "[]"
+        );
+    }
+
+    #[test]
+    fn merging_orders_by_time_and_keeps_the_first_copy() {
+        let a = format!("[{},{}]", entry("2", 20, "a2"), entry("1", 10, "a1"));
+        let b = format!("[{},{}]", entry("3", 30, "b3"), entry("1", 10, "b1"));
+        assert_eq!(merge_history(std::slice::from_ref(&a)).unwrap(), a);
+        let merged = merge_history(&[a, b]).unwrap();
+        assert_eq!(ids(&merged), ["3", "2", "1"]);
+        assert!(merged.contains("a1") && !merged.contains("b1"));
+        assert!(merge_history(&["[]".into(), "nope".into()]).is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics (diag.rs): a local timing log the user can read or send on.
+// ---------------------------------------------------------------------------
+
+/// What Settings → Diagnostics shows before any report is made.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagInfo {
+    version: String,
+    channel: &'static str,
+    os: &'static str,
+    arch: &'static str,
+    /// Where the log file is, for the user to find it. `None` if it never started.
+    log_path: Option<String>,
+}
+
+fn diag_info_for(app: &tauri::AppHandle) -> DiagInfo {
+    DiagInfo {
+        version: app.package_info().version.to_string(),
+        channel: distribution_channel(),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        log_path: diag::log_path().map(|path| path.display().to_string()),
+    }
+}
+
+#[tauri::command]
+fn diag_info(app: tauri::AppHandle) -> DiagInfo {
+    diag_info_for(&app)
+}
+
+/// A timing event from the frontend (IPC round trip, time to paint). Bounded and
+/// stripped to short plain values by `diag::sanitize`; never fails the caller.
+#[tauri::command]
+fn diag_event(kind: String, fields: serde_json::Map<String, serde_json::Value>) {
+    if let Some((kind, fields)) = diag::sanitize(&kind, &fields) {
+        diag::event(&kind, fields);
+    }
+}
+
+/// The text a user sends when something is slow or odd: a short header (version,
+/// platform, open-connection count) and the newest part of the log. `client` is
+/// the frontend's own line about its web view, bounded like any other event text.
+#[tauri::command]
+async fn diag_report(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    client: Option<String>,
+) -> Result<String, AppError> {
+    let info = diag_info_for(&app);
+    let open = lock_sync(&state.conns).len();
+    let client: String = client
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    let log = tokio::task::spawn_blocking(|| diag::recent(diag::MAX_REPORT_LOG_BYTES))
+        .await
+        .map_err(|e| AppError::new(format!("diagnostics task failed: {e}")))?;
+    Ok(diag_report_text(
+        &info,
+        &diag::now_iso(),
+        &client,
+        open,
+        &log,
+    ))
+}
+
+/// The report a user copies or saves: a plain header, one field per line with no
+/// indentation, then the log lines exactly as they were written.
+fn diag_report_text(
+    info: &DiagInfo,
+    generated: &str,
+    client: &str,
+    open: usize,
+    log: &str,
+) -> String {
+    let header = [
+        "Tusk diagnostics report".to_string(),
+        format!("generated: {generated}"),
+        format!("version: {} ({})", info.version, info.channel),
+        format!("platform: {} {}", info.os, info.arch),
+        format!(
+            "web view: {}",
+            if client.is_empty() { "unknown" } else { client }
+        ),
+        format!("open connections: {open}"),
+        "contents: timings, counts and sizes only. No SQL text, no result data, no host, user or database names.".to_string(),
+        "--- recent events, oldest first ---".to_string(),
+    ];
+    let mut text = header.join("\n");
+    text.push('\n');
+    if log.is_empty() {
+        text.push_str("(no events recorded)\n");
+    } else {
+        text.push_str(log);
+    }
+    text
+}
+
+#[cfg(test)]
+mod diag_report_tests {
+    use super::*;
+
+    #[test]
+    fn the_report_is_one_unindented_field_per_line_then_the_log() {
+        let info = DiagInfo {
+            version: "0.13.1".into(),
+            channel: "direct",
+            os: "windows",
+            arch: "x86_64",
+            log_path: None,
+        };
+        let log = "{\"kind\":\"start\"}\n{\"kind\":\"connect\"}\n";
+        let text = diag_report_text(
+            &info,
+            "2026-12-09T19:01:05.951Z",
+            "Edg/158 | 1200x820 @1x",
+            2,
+            log,
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Tusk diagnostics report");
+        assert_eq!(lines[1], "generated: 2026-12-09T19:01:05.951Z");
+        assert_eq!(lines[2], "version: 0.13.1 (direct)");
+        assert_eq!(lines[3], "platform: windows x86_64");
+        assert_eq!(lines[4], "web view: Edg/158 | 1200x820 @1x");
+        assert_eq!(lines[5], "open connections: 2");
+        assert_eq!(lines[7], "--- recent events, oldest first ---");
+        assert_eq!(
+            &lines[8..],
+            ["{\"kind\":\"start\"}", "{\"kind\":\"connect\"}"]
+        );
+        assert!(lines.iter().all(|line| !line.starts_with(' ')), "{text}");
+
+        let empty = diag_report_text(&info, "t", "", 0, "");
+        assert!(empty.contains("web view: unknown\n"));
+        assert!(empty.ends_with("--- recent events, oldest first ---\n(no events recorded)\n"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2583,6 +3234,17 @@ pub fn run() {
             // Publish the app-config directory to the SSH module before any connect can
             // run, so host-key trust decisions have somewhere to live.
             if let Ok(dir) = tauri::Manager::path(app).app_config_dir() {
+                diag::init(dir.join("logs"));
+                let mut started = serde_json::Map::new();
+                started.insert(
+                    "version".into(),
+                    app.package_info().version.to_string().into(),
+                );
+                started.insert("os".into(), std::env::consts::OS.into());
+                started.insert("arch".into(), std::env::consts::ARCH.into());
+                diag::event("start", started);
+                // History written before it was encrypted is sealed in the background.
+                tauri::async_runtime::spawn(seal_legacy_history(dir.join("history")));
                 ssh::set_trust_dir(dir);
             }
             // Arm the Slack bot when autostart is enabled. It is NOT started here: the
@@ -2640,6 +3302,9 @@ pub fn run() {
             load_history,
             save_history,
             migrate_history,
+            diag_info,
+            diag_event,
+            diag_report,
             ai::ai_save_key,
             ai::ai_has_key,
             ai::ai_clear_key,

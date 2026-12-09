@@ -55,8 +55,25 @@ export type OperationDeps = {
   transactionFromError(error: unknown): TransactionStatus | null;
   errorMessage(error: unknown): string;
   now(): number;
+  /**
+   * Timing of a finished, labelled operation for the local diagnostics log. Numbers,
+   * flags and the fixed label only: never SQL, never an error message.
+   */
+  diag?(event: OperationTiming): void;
   setInterval(fn: () => void, ms: number): unknown;
   clearInterval(handle: unknown): void;
+};
+
+export type OperationTiming = {
+  label: string;
+  connectionId: string;
+  /** Stream release + the `prepare` phase (editability prefetch, PRAGMA toggle). */
+  prepareMs: number;
+  /** The backend call itself, as the web view saw it: IPC both ways plus the command. */
+  runMs: number;
+  totalMs: number;
+  ok: boolean;
+  cancelled: boolean;
 };
 
 export type HistorySpec = {
@@ -81,6 +98,8 @@ export type Operation<T> = {
   needs: "idle" | "owner" | "none";
   /** The tab acting; required for `owner`, and the tab a run replaces the stream of. */
   tabId?: string | null;
+  /** A fixed word naming the path ("run", "page"); set it to have the timing logged. */
+  label?: string;
   /** Statement text, for the failed-transaction recovery rule (`owner` only). */
   sql?: string;
   engine?: SqlEngine;
@@ -204,6 +223,14 @@ export function createOperationRunner(deps: OperationDeps) {
       ? deps.setInterval(() => { if (current()) op.tick!(elapsed()); }, TICK_MS)
       : null;
     let stage: "prepare" | "run" = "prepare";
+    let prepareMs = 0;
+    const timing = (ok: boolean, cancelled: boolean) => {
+      if (!op.label || !deps.diag) return;
+      const totalMs = elapsed();
+      try {
+        deps.diag({ label: op.label, connectionId: c.id, prepareMs, runMs: Math.max(0, totalMs - prepareMs), totalMs, ok, cancelled });
+      } catch { /* diagnostics never fail an operation */ }
+    };
     try {
       if (op.prepare) {
         await op.prepare();
@@ -213,7 +240,9 @@ export function createOperationRunner(deps: OperationDeps) {
         }
       }
       stage = "run";
+      prepareMs = elapsed();
       const value = await op.run();
+      timing(true, false);
       const embedded = statusIn(value);
       let accepted = true;
       if (embedded) {
@@ -242,6 +271,7 @@ export function createOperationRunner(deps: OperationDeps) {
       }
       const message = deps.errorMessage(e);
       const cancelled = isCancelledError(e, message);
+      if (stage === "run") timing(false, cancelled);
       const after = embedded ?? deps.transactionOf(c.id);
       if (op.history) {
         deps.recordHistory({

@@ -791,15 +791,11 @@ impl Backend {
     /// Apply the console's active schema (search_path). No-op where unsupported.
     pub async fn apply_search_path(&self, schema: &Option<String>) -> Result<(), AppError> {
         match self {
-            Backend::Pg(p) => {
-                let sql = match schema.as_deref() {
-                    Some(s) if !s.is_empty() => {
-                        format!("SET search_path TO {}, public", db::ident(s))
-                    }
-                    _ => "RESET search_path".to_string(),
-                };
-                p.client.batch_execute(&sql).await.map_err(Into::into)
-            }
+            Backend::Pg(p) => p
+                .client
+                .batch_execute(&pg_search_path_sql(schema))
+                .await
+                .map_err(Into::into),
             _ => Ok(()), // embedded drivers have no per-session search_path
         }
     }
@@ -1070,6 +1066,56 @@ impl Backend {
         }
     }
 
+    /// The editor's single-statement run (`lib.rs` `exec_plan`): end the stream it
+    /// replaces, apply the tab's search path (`search_path` = `Some` when the plan
+    /// wants it), and run on the idle session or the manual transaction's (`manual`
+    /// = its mode). PostgreSQL sends a cursorable read as one batch
+    /// (`pg_cursor_batch`); every other case keeps the separate calls.
+    pub async fn run_editor_single(
+        &mut self,
+        trimmed: &str,
+        page: u32,
+        cursorable: bool,
+        manual: Option<TransactionMode>,
+        search_path: Option<&Option<String>>,
+    ) -> Result<QueryOutcome, AppError> {
+        if let (Backend::Pg(_), true) = (&*self, cursorable) {
+            // The driver guards `run_single` applies, ahead of the batch. A refusal
+            // still ends the replaced stream, as the separate path would have.
+            let refused = if script::effective_start_for(trimmed, self.engine()).starts_with('\\') {
+                Some("psql meta-commands are not supported")
+            } else if self.config().read_only
+                && !crate::sqlguard::is_read_only_stmt(trimmed, self.engine())
+            {
+                Some("connection is read-only. Writes and side effects are blocked.")
+            } else {
+                None
+            };
+            if let Some(message) = refused {
+                self.close_stream(manual.is_some()).await?;
+                return Err(AppError::new(message));
+            }
+            let search = search_path.map(pg_search_path_sql);
+            let Backend::Pg(p) = self else {
+                unreachable!("matched above")
+            };
+            return p
+                .run_cursor(trimmed, page, manual.is_some(), true, search.as_deref())
+                .await;
+        }
+        self.close_stream(manual.is_some()).await?;
+        if let Some(schema) = search_path {
+            self.apply_search_path(schema).await?;
+        }
+        match manual {
+            Some(mode) => {
+                self.run_manual_single(trimmed, page, cursorable, mode)
+                    .await
+            }
+            None => self.run_single(trimmed, page, cursorable).await,
+        }
+    }
+
     pub async fn run_transaction_statement(
         &mut self,
         sql: &str,
@@ -1246,6 +1292,18 @@ impl Backend {
         sql: &str,
     ) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), AppError> {
         self.query_text_limited(sql, db::CATALOG_TEXT_LIMITS).await
+    }
+
+    /// One trivial round trip on the session, timed, for the diagnostics log's
+    /// latency probe. `None` on the embedded engines (no network to measure) and
+    /// when the probe fails.
+    pub async fn ping(&self) -> Option<std::time::Duration> {
+        if matches!(self, Backend::Duck(_) | Backend::Sqlite(_)) {
+            return None;
+        }
+        let sent = std::time::Instant::now();
+        self.query_text("SELECT 1").await.ok()?;
+        Some(sent.elapsed())
     }
 
     /// Shallow object tree (sidebar). PG = rich pg_catalog; embedded = catalog views.
@@ -1771,6 +1829,52 @@ fn sample_sql(b: &Backend, schema: &str, table: &str, limit: u32) -> String {
     format!("SELECT * FROM {rel} LIMIT {limit}")
 }
 
+/// The statement that applies a tab's active schema on PostgreSQL.
+fn pg_search_path_sql(schema: &Option<String>) -> String {
+    match schema.as_deref() {
+        Some(s) if !s.is_empty() => format!("SET search_path TO {}, public", db::ident(s)),
+        _ => "RESET search_path".to_string(),
+    }
+}
+
+/// Everything a fresh PostgreSQL cursor run sends, as ONE simple-query string, in
+/// order: end the stream it replaces (`ROLLBACK` of the old cursor's own
+/// transaction, or `CLOSE` inside a manual one), `BEGIN` when idle, the search
+/// path, `DECLARE`, and the first `FETCH`. Sent statement by statement this was up
+/// to six round trips where psql needs one, which a remote server makes visible.
+///
+/// The user's text is followed by a newline before its `;`, so a trailing `--`
+/// comment cannot swallow the `FETCH` (the checked parse already refused anything
+/// that would leave a quote or block comment open).
+fn pg_cursor_batch(
+    trimmed: &str,
+    cursor_name: &str,
+    page: u32,
+    manual_transaction: bool,
+    previous: Option<&str>,
+    search_path: Option<&str>,
+) -> String {
+    let mut batch = String::with_capacity(trimmed.len() + 160);
+    match previous {
+        Some(name) if manual_transaction => {
+            batch.push_str(&format!("CLOSE {};\n", db::ident(name)));
+        }
+        Some(_) => batch.push_str("ROLLBACK;\n"),
+        None => {}
+    }
+    if !manual_transaction {
+        batch.push_str("BEGIN;\n");
+    }
+    if let Some(sql) = search_path {
+        batch.push_str(sql);
+        batch.push_str(";\n");
+    }
+    let cursor = db::ident(cursor_name);
+    batch.push_str(&format!("DECLARE {cursor} CURSOR FOR {trimmed}\n;\n"));
+    batch.push_str(&format!("FETCH FORWARD {page} FROM {cursor}"));
+    batch
+}
+
 impl PgConn {
     fn next_cursor_name() -> String {
         static NEXT_CURSOR: AtomicUsize = AtomicUsize::new(1);
@@ -1788,19 +1892,16 @@ impl PgConn {
         };
         let auto_transaction = self.cursor_auto_transaction;
         self.cursor_auto_transaction = false;
-        if let Err(e) = self
-            .client
-            .batch_execute(&format!("CLOSE {}", db::ident(&name)))
-            .await
-        {
-            if auto_transaction {
-                let _ = self.client.batch_execute("ROLLBACK").await;
-            }
-            return Err(e.into());
-        }
         if !auto_transaction {
-            return Ok(());
+            // Inside the user's transaction: close the cursor, leave the unit open.
+            return self
+                .client
+                .batch_execute(&format!("CLOSE {}", db::ident(&name)))
+                .await
+                .map_err(Into::into);
         }
+        // The cursor's own transaction: COMMIT closes every cursor declared in it
+        // (none is WITH HOLD), so a separate CLOSE would only cost a round trip.
         if let Err(e) = self.client.batch_execute("COMMIT").await {
             let _ = self.client.batch_execute("ROLLBACK").await;
             return Err(AppError::new(format!(
@@ -1827,44 +1928,8 @@ impl PgConn {
         manual_transaction: bool,
     ) -> Result<QueryOutcome, AppError> {
         if cursorable {
-            if !manual_transaction {
-                self.client.batch_execute("BEGIN").await?;
-            }
-            let cursor_name = Self::next_cursor_name();
-            let declare = format!("DECLARE {} CURSOR FOR {trimmed}", db::ident(&cursor_name));
-            if let Err(e) = self.client.batch_execute(&declare).await {
-                if !manual_transaction {
-                    let _ = self.client.batch_execute("ROLLBACK").await;
-                }
-                return Err(e.into());
-            }
-            self.cursor_name = Some(cursor_name.clone());
-            self.cursor_auto_transaction = !manual_transaction;
-            let fetch = format!("FETCH FORWARD {page} FROM {}", db::ident(&cursor_name));
-            let messages = match self.client.simple_query(&fetch).await {
-                Ok(m) => m,
-                Err(e) => {
-                    self.fail_cursor().await;
-                    return Err(e.into());
-                }
-            };
-            let (columns, rows) = match db::collect_rows_limited(&messages, db::USER_TEXT_LIMITS) {
-                Ok(result) => result,
-                Err(error) => {
-                    self.fail_cursor().await;
-                    return Err(error);
-                }
-            };
-            let done = (rows.len() as u32) < page;
-            if done {
-                self.finish_cursor().await?;
-            }
-            Ok(QueryOutcome::Rows {
-                columns,
-                rows,
-                done,
-                note: None,
-            })
+            self.run_cursor(trimmed, page, manual_transaction, false, None)
+                .await
         } else {
             let messages = self.client.simple_query(trimmed).await?;
             let (columns, rows) = db::collect_rows_limited(&messages, db::USER_TEXT_LIMITS)?;
@@ -1894,6 +1959,73 @@ impl PgConn {
                 })
             }
         }
+    }
+
+    /// Open a cursor over one read and fetch its first page in ONE simple-query
+    /// round trip (see `pg_cursor_batch`). `close_previous` folds the end of the
+    /// stream this run replaces into the same batch; `search_path` is the SET/RESET
+    /// the tab's active schema needs.
+    ///
+    /// A multi-statement simple query is one implicit transaction that the batch's
+    /// own `BEGIN` turns into a regular one, so on the idle path the search path is
+    /// applied INSIDE the cursor's transaction: it lasts once the cursor commits and
+    /// reverts if the stream is rolled back. Every run applies it again, so nothing
+    /// relies on it persisting.
+    async fn run_cursor(
+        &mut self,
+        trimmed: &str,
+        page: u32,
+        manual_transaction: bool,
+        close_previous: bool,
+        search_path: Option<&str>,
+    ) -> Result<QueryOutcome, AppError> {
+        let previous = if close_previous {
+            self.cursor_auto_transaction = false;
+            self.cursor_name.take()
+        } else {
+            None
+        };
+        let cursor_name = Self::next_cursor_name();
+        let batch = pg_cursor_batch(
+            trimmed,
+            &cursor_name,
+            page,
+            manual_transaction,
+            previous.as_deref(),
+            search_path,
+        );
+        let messages = match self.client.simple_query(&batch).await {
+            Ok(m) => m,
+            Err(e) => {
+                // The batch stops at its first error. Idle, that leaves the cursor's
+                // transaction aborted (or, before BEGIN, none at all — a redundant
+                // ROLLBACK is only a warning). In a manual transaction the failure
+                // belongs to the user's unit and `settle_failure` classifies it.
+                if !manual_transaction {
+                    let _ = self.client.batch_execute("ROLLBACK").await;
+                }
+                return Err(e.into());
+            }
+        };
+        self.cursor_name = Some(cursor_name);
+        self.cursor_auto_transaction = !manual_transaction;
+        let (columns, rows) = match db::collect_rows_limited(&messages, db::USER_TEXT_LIMITS) {
+            Ok(result) => result,
+            Err(error) => {
+                self.fail_cursor().await;
+                return Err(error);
+            }
+        };
+        let done = (rows.len() as u32) < page;
+        if done {
+            self.finish_cursor().await?;
+        }
+        Ok(QueryOutcome::Rows {
+            columns,
+            rows,
+            done,
+            note: None,
+        })
     }
 
     async fn fetch_page(&mut self, page: u32) -> Result<FetchResult, AppError> {
@@ -4463,6 +4595,35 @@ pub(crate) async fn mysql_monitor_query(
 }
 
 impl MsSqlConn {
+    /// Test oracle: the column names of every result set the server returns for `sql`
+    /// (one batch), and whether an error stopped it.
+    #[cfg(test)]
+    pub(crate) async fn oracle_result_sets(&self, sql: &str) -> (Vec<Vec<String>>, bool) {
+        use futures_util::TryStreamExt;
+        let mut client = self.client.lock().await;
+        let mut out: Vec<Vec<String>> = Vec::new();
+        let mut stream = match client.simple_query(sql).await {
+            Ok(stream) => stream,
+            Err(_) => return (out, true),
+        };
+        loop {
+            match stream.try_next().await {
+                Ok(Some(item)) => {
+                    if let Some(meta) = item.as_metadata() {
+                        out.push(
+                            meta.columns()
+                                .iter()
+                                .map(|c| c.name().to_string())
+                                .collect(),
+                        );
+                    }
+                }
+                Ok(None) => return (out, false),
+                Err(_) => return (out, true),
+            }
+        }
+    }
+
     /// Run one of the monitor's statements (or a short fixed batch) on the sidecar.
     pub(crate) async fn monitor_query(
         &self,
@@ -6480,6 +6641,39 @@ fn duck_macro_ddl(conn: &duckdb::Connection, schema: &str, name: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PostgreSQL cursor run is one batch: the replaced stream's end, BEGIN when
+    /// idle, the search path, DECLARE and the first FETCH, in that order.
+    #[test]
+    fn pg_cursor_batch_folds_the_run_into_one_round_trip() {
+        let search = pg_search_path_sql(&Some("s\"x".to_string()));
+        assert_eq!(search, "SET search_path TO \"s\"\"x\", public");
+        assert_eq!(pg_search_path_sql(&None), "RESET search_path");
+        assert_eq!(
+            pg_search_path_sql(&Some(String::new())),
+            "RESET search_path"
+        );
+
+        assert_eq!(
+            pg_cursor_batch("SELECT 1", "c1", 1000, false, Some("c0"), Some(&search)),
+            "ROLLBACK;\nBEGIN;\nSET search_path TO \"s\"\"x\", public;\n\
+             DECLARE \"c1\" CURSOR FOR SELECT 1\n;\nFETCH FORWARD 1000 FROM \"c1\""
+        );
+        // A manual transaction closes only the old cursor and never nests a BEGIN.
+        assert_eq!(
+            pg_cursor_batch("SELECT 1", "c1", 5, true, Some("c0"), None),
+            "CLOSE \"c0\";\nDECLARE \"c1\" CURSOR FOR SELECT 1\n;\nFETCH FORWARD 5 FROM \"c1\""
+        );
+        assert_eq!(
+            pg_cursor_batch("SELECT 1", "c1", 5, false, None, None),
+            "BEGIN;\nDECLARE \"c1\" CURSOR FOR SELECT 1\n;\nFETCH FORWARD 5 FROM \"c1\""
+        );
+        // A trailing line comment ends at the newline, before the FETCH's `;`.
+        let batch = pg_cursor_batch("SELECT 1 -- note", "c1", 5, false, None, None);
+        assert!(batch.ends_with("SELECT 1 -- note\n;\nFETCH FORWARD 5 FROM \"c1\""));
+        let items = script::parse(&batch).unwrap();
+        assert_eq!(items.len(), 3, "BEGIN, DECLARE and FETCH stay separate");
+    }
 
     /// The Explorer sends "function" for every routine; a procedure must still resolve.
     #[test]

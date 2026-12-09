@@ -101,6 +101,11 @@ tiberius-ng = { version = "0.13.1", default-features = false, features = ["nativ
 # an unknown one. Versions match russh's own, so no extra copy is compiled.
 hmac = "0.13"
 sha1 = "0.11"
+# Query history is encrypted at rest (vault.rs): AES-256-GCM from `ring`, the same
+# crate rustls already links, and base64 for the one-line text envelope. Both are
+# in the tree already, so neither adds a crate.
+ring = "0.17"
+base64 = "0.22"
 
 # Dev builds: full debuginfo for the bundled DuckDB/Arrow/SQLite tree costs
 # ~20 GB of target/ artifacts and regularly fills the disk. line-tables-only
@@ -119,6 +124,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # `ssh_tests.rs`. Version pinned to russh's own `rand` so `PrivateKey::random` accepts
 # the RNG (a mismatched rand_core makes the CryptoRng bound unsatisfiable).
 rand = { version = "0.10", features = ["thread_rng"] }
+# Test-only: property-based checks of the stated safety claims (read-only guard,
+# statement splitter, query planner, text budget) in `src/safety_props/`.
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

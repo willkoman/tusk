@@ -64,6 +64,8 @@ export type QueryOutcome =
 export type QueryResult = QueryOutcome & { transaction: TransactionStatus };
 export type FetchResult = { rows: (string | null)[][]; done: boolean; interrupted?: boolean; transaction: TransactionStatus };
 export type ConnectReply = { connection_id: string; server_version: string; read_only: boolean; viaSsh?: boolean };
+/** `diag_info`: what Settings → Diagnostics shows. `logPath` is null if the log never started. */
+export type DiagInfo = { version: string; channel: string; os: string; arch: string; logPath: string | null };
 export type SampleRows = { columns: string[]; rows: (string | null)[][] };
 export type SchemaGraphReply = { tables: unknown[]; edges: FkEdge[] };
 export type TableExportResult = { schema: string; name: string; path: string; rows: number; error: string };
@@ -176,6 +178,20 @@ export const commands = {
   loadHistory: (connKey: string) => invoke<string>("load_history", { connKey }),
   saveHistory: (connKey: string, json: string) => invoke<void>("save_history", { connKey, json }),
   migrateHistory: (fromKey: string, toKey: string) => invoke<string>("migrate_history", { fromKey, toKey }),
+
+  // diagnostics (local timing log; nothing is transmitted)
+  diagInfo: () => invoke<DiagInfo>("diag_info"),
+  /**
+   * Append a timing event to the local log. Fire-and-forget: it never rejects and
+   * never throws, so a call site needs no handling. Numbers, booleans and short
+   * fixed words only — never SQL, identifiers, values or error text.
+   */
+  diagEvent: (kind: string, fields: Record<string, number | boolean | string | null>): void => {
+    try {
+      void invoke<void>("diag_event", { kind, fields }).catch(() => {});
+    } catch { /* outside Tauri */ }
+  },
+  diagReport: (client: string) => invoke<string>("diag_report", { client }),
 
   // AI
   aiChat: (req: AiChatRequest, onEvent: Channel<AiEvent>) => invoke<void>("ai_chat", { req, onEvent }),

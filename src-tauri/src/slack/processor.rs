@@ -1887,9 +1887,12 @@ mod tests {
 
     #[test]
     fn mysql_executable_comments_are_never_masked_as_inert() {
-        assert!(validate_read_only("SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */").is_err());
-        assert!(validate_read_only("SELECT 1 /*M!100100 INTO OUTFILE '/tmp/x' */").is_err());
-        assert!(validate_read_only("SELECT '/*! DROP TABLE x */' AS text").is_ok());
+        let my = |sql| super::validate_read_only(sql, script::TransactionEngine::MySql);
+        assert!(my("SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */").is_err());
+        assert!(my("SELECT 1 /*M!100100 INTO OUTFILE '/tmp/x' */").is_err());
+        assert!(my("SELECT '/*! DROP TABLE x */' AS text").is_ok());
+        // PostgreSQL executes nothing inside a comment, `!` or not.
+        assert!(validate_read_only("SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */").is_ok());
     }
 
     #[test]
