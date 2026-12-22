@@ -35,8 +35,12 @@ pub(crate) fn tusk_reading(sql: &str, e: E) -> Vec<Reading> {
         let mut aliases = Vec::new();
         for (k, t) in code.iter().enumerate() {
             if t.kind == Kind::Word && b[t.start..t.end].eq_ignore_ascii_case(b"as") {
-                if let Some(a) = code.get(k + 1) {
-                    aliases.push(alias_name(&sql[a.start..a.end], a.kind, e));
+                // `None`: the engine's name for this alias is not predicted.
+                if let Some(name) = code
+                    .get(k + 1)
+                    .and_then(|a| alias_name(&sql[a.start..a.end], a.kind, e))
+                {
+                    aliases.push(name);
                 }
             }
         }
@@ -79,23 +83,64 @@ fn code_tokens(b: &[u8], from: usize, to: usize, e: E, out: &mut Vec<sqllex::Tok
     }
 }
 
-fn alias_name(text: &str, kind: Kind, e: E) -> String {
+/// The column name the engine gives an alias token, or `None` where it is not
+/// predicted.
+fn alias_name(text: &str, kind: Kind, e: E) -> Option<String> {
     if kind != Kind::QuotedIdent && kind != Kind::Str {
-        return text.to_ascii_lowercase();
+        return Some(text.to_ascii_lowercase());
     }
     if e == E::MySql && kind == Kind::Str {
-        return mysql_unescape(
+        return Some(mysql_unescape(
             &text[1..text.len().saturating_sub(1).max(1)],
             text.as_bytes()[0],
-        );
+        ));
     }
-    let open = text.as_bytes()[0];
+    // PostgreSQL / DuckDB `E'…'`: the token starts at the prefix, not at the quote.
+    let b = text.as_bytes();
+    if kind == Kind::Str && matches!(b, [b'e' | b'E', b'\'', ..]) {
+        let name = escape_string_value(&text[2..text.len().saturating_sub(1).max(2)])?;
+        // DuckDB ignores an empty string alias and names the column itself.
+        return (!name.is_empty()).then_some(name);
+    }
+    let open = b[0];
     let close = if open == b'[' { ']' } else { open as char };
     let inner = &text[1..text.len().saturating_sub(1).max(1)];
     if open == b'[' && !inner.contains("]]") {
-        return inner.to_string();
+        return Some(inner.to_string());
     }
-    inner.replace(&format!("{close}{close}"), &close.to_string())
+    let name = inner.replace(&format!("{close}{close}"), &close.to_string());
+    if e == E::DuckDb && kind == Kind::Str && name.is_empty() {
+        return None;
+    }
+    Some(name)
+}
+
+/// The value of an `E'…'` body: a doubled quote, and the backslash escapes that stand
+/// for one fixed character. `None` for the numeric forms (octal, `\x`, `\u`, `\U`).
+fn escape_string_value(inner: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                '0'..='7' | 'x' | 'u' | 'U' => return None,
+                other => out.push(other),
+            },
+            '\'' => {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                }
+                out.push('\'');
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
 }
 
 /// A MySQL string's value: `\x` escapes (`\%` and `\_` keep the backslash) and a

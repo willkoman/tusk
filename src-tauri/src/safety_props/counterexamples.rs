@@ -189,16 +189,16 @@ fn mysql_backslash_quote_is_refused_before_execution() {
     assert!(refused_read_only(MYSQL_BACKSLASH, E::MySql));
 }
 
-// ---- Gap 8 (OPEN, oracle only): an `E''` string as a DuckDB column alias --------------------
+// ---- Gap 8 (fixed, oracle only): an `E''` string as a DuckDB column alias ------------------
 // Found 2026-12-22 by `oracle::duckdb_reads_every_script_the_way_tusk_does`, about one
-// run in several. DuckDB nests comments, so the block comment swallows `zq0x0q; --` and
+// run in five. DuckDB nests comments, so the block comment swallows `zq0x0q; --` and
 // the statement is `select 1 as E''`: DuckDB takes a string as an alias and, the string
-// being empty, names the column `1`. Tusk tokenizes it the same way (one statement, the
-// marker is not a code word); what disagrees is the ORACLE's `alias_name`, which strips
-// one byte from each end of the token `E''` and predicts a column named `'`. So neither
-// the splitter nor the read-only guard is wrong here, but the property fails whenever
-// the generator produces the shape. The fix belongs in `oracle::alias_name` (step over
-// the `E` prefix; an empty alias predicts no column name).
+// being empty, names the column `1`. Tusk tokenized it the same way (one statement, the
+// marker is not a code word); what disagreed was the ORACLE's `alias_name`, which
+// stripped one byte from each end of the token `E''` and predicted a column named `'`.
+// Neither the splitter nor the read-only guard was wrong. `alias_name` now steps over
+// the `E` prefix and reads the escapes, and predicts no name for an empty DuckDB string
+// alias or for a numeric escape.
 const DUCK_EMPTY_ESCAPE_ALIAS: &str = "select  1 as /*/**/ zq0x0q; --*/E''\n";
 
 #[test]
@@ -211,14 +211,23 @@ fn engine_reads_duckdb_empty_escape_string_alias() {
 }
 
 #[test]
-#[ignore = "gap 8: the oracle misreads an E'' alias (see the comment above)"]
-fn gap_8_oracle_reads_an_empty_escape_string_alias() {
-    let engine = super::oracle::Duck::new()
-        .reading(DUCK_EMPTY_ESCAPE_ALIAS)
-        .unwrap();
-    let tusk = super::oracle::tusk_reading(DUCK_EMPTY_ESCAPE_ALIAS, E::DuckDb);
-    assert!(
-        super::oracle::agrees(&tusk, &engine),
-        "duckdb: {engine:?}\ntusk: {tusk:?}"
-    );
+fn gap_8_oracle_reads_escape_string_aliases() {
+    // (script, the column names DuckDB itself reports)
+    let cases: [(&str, &str); 6] = [
+        (DUCK_EMPTY_ESCAPE_ALIAS, "1"),
+        ("select 1 as ''", "1"),
+        ("select 1 as E'a\\'b'", "a'b"),
+        ("select 1 as e'a''b'", "a'b"),
+        ("select 1 as E'a\\nb'", "a\nb"),
+        ("select 1 as E'\\x41'", "A"),
+    ];
+    for (sql, column) in cases {
+        let engine = super::oracle::Duck::new().reading(sql).unwrap();
+        assert_eq!(engine, vec![vec![column.to_string()]], "{sql}");
+        let tusk = super::oracle::tusk_reading(sql, E::DuckDb);
+        assert!(
+            super::oracle::agrees(&tusk, &engine),
+            "duckdb: {engine:?}\ntusk: {tusk:?}"
+        );
+    }
 }
