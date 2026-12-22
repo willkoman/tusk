@@ -1,6 +1,6 @@
 {
   "name": "tusk",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "",
   "type": "module",
   "scripts": {
@@ -42,5 +42,10 @@
     "vite": "^8.3.7",
     "vite-plugin-solid": "^2.11.15",
     "vitest": "^5.1.0"
+  },
+  "overrides": {
+    "babel-plugin-jsx-dom-expressions": {
+      "parse5": "^8.1.1"
+    }
   }
 }

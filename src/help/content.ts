@@ -3907,6 +3907,18 @@ export const TOPICS: Topic[] = [
       },
       {
         "k": "h",
+        "text": "v0.15.0 — SQL Server Windows authentication",
+        "id": "v0-15-0"
+      },
+      {
+        "k": "list",
+        "items": [
+          "**SQL Server connections can use Windows authentication.** The connect form's **Authentication** choice signs in as the Windows account running Tusk, with no user or password and nothing in the keychain — what a server set to Windows-only authentication requires. Tusk on Windows only; the connection still goes over TCP, so a local instance needs TCP/IP enabled and its port entered. See [[topic:getting-started|Getting started]].",
+          "**Security update**: the ECDSA P-521 signing library used by SSH tunnels is patched (RUSTSEC-2026-0662). No key needs replacing."
+        ]
+      },
+      {
+        "k": "h",
         "text": "v0.14.0 — encrypted history, diagnostics report, faster PostgreSQL runs",
         "id": "v0-14-0"
       },

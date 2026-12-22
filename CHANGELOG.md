@@ -2,13 +2,14 @@
 
 All notable changes to **Tusk** (fast native Postgres-first DB client). Format loosely follows Keep a Changelog. Newest first.
 
-## [Unreleased]
+## [0.15.0] - 2026-12-22
 
 ### Added
 - **SQL Server connections can use Windows authentication.** The connect form has an **Authentication** choice for SQL Server: *SQL Server login* (user and password, as before) or *Windows authentication*, which signs in as the Windows account running Tusk — the "trusted connection" that a server set to Windows-only authentication requires, and the only way in for an account that has no SQL login. There is no user or password to enter and nothing goes to the keychain, so a saved profile connects on one click, and the database monitor's own session signs in the same way. It works in Tusk on Windows only, where the operating system vouches for the account; on macOS and Linux the choice is disabled and a profile that uses it is refused with the reason. The connection still goes over TCP to the host and port in the form, so a local SQL Server Express or named instance needs TCP/IP enabled and its port entered.
 
 ### Fixed
 - **A vulnerable signing library is patched.** `p521` moves to 0.14.1 and `ecdsa` to 0.17.1, closing RUSTSEC-2026-0662: a P-521 ECDSA private key could be recovered from signatures over specially chosen pre-hashed inputs of 66 bytes or more. Tusk reaches this code only when an SSH tunnel signs in with an ECDSA P-521 private key, and that signs the ordinary way (SHA-512, a 64-byte digest), which the advisory says is not affected, so no key needs replacing. The yanked `ecdsa` 0.17.0 release is gone from the build too.
+- **A build-tool advisory is cleared.** The HTML parser the SolidJS compiler uses while Tusk is built (`parse5`) is pinned to 8.1.1, closing GHSA-wp8c-jm64-5g84 (a denial of service on crafted HTML). It only ever reads Tusk's own templates at build time and is not part of the installed app.
 
 ## [0.14.0] - 2026-12-09
 
