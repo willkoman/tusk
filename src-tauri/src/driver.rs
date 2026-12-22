@@ -4529,6 +4529,34 @@ impl Backend {
     }
 }
 
+/// How a SQL Server session signs in: a SQL Server login by default, or — with
+/// `auth: "windows"` — Windows authentication as the account running Tusk, which SSPI
+/// proves to the server without Tusk ever holding a password. Every SQL Server
+/// connection goes through here (the UI session and its reconnects, the monitor
+/// sidecar, Slack's read-only backend), so they all sign in the same way.
+///
+/// Windows only: tiberius' SSPI binding (`winauth`) exists only there. The Unix
+/// equivalents (Kerberos through the system GSSAPI library, or NTLM with a typed
+/// password) are separate tiberius features Tusk does not build.
+fn mssql_auth(config: &ConnectionConfig) -> Result<tiberius::AuthMethod, AppError> {
+    if !config.windows_auth() {
+        return Ok(tiberius::AuthMethod::sql_server(
+            &config.user,
+            &config.password,
+        ));
+    }
+    #[cfg(windows)]
+    {
+        Ok(tiberius::AuthMethod::Integrated)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(AppError::new(
+            "Windows authentication needs Tusk running on Windows: it signs in as the Windows account running the app. On this system, use a SQL Server login instead.",
+        ))
+    }
+}
+
 /// A SQL Server connection that names itself `app_name` (`program_name` in
 /// `sys.dm_exec_sessions`) instead of `Tusk`; reconnects keep the name.
 pub(crate) async fn connect_mssql_as(
@@ -4844,9 +4872,12 @@ impl MsSqlConn {
         tunnel: Option<crate::ssh::Tunnel>,
         app_name: &'static str,
     ) -> Result<(Backend, String), AppError> {
-        if config.user.trim().is_empty() {
+        if config.windows_auth() {
+            // Refuse on a platform without SSPI before a tunnel or socket is opened.
+            mssql_auth(config)?;
+        } else if config.user.trim().is_empty() {
             return Err(AppError::new(
-                "SQL Server integrated (Windows) authentication isn't supported yet. Enter a SQL login and password.",
+                "Enter a SQL Server login and password, or set Authentication to Windows authentication to sign in as the current Windows account (Tusk on Windows only).",
             ));
         }
         // The tunnel comes up first so a failure names the SSH stage, not the DB.
@@ -4915,10 +4946,7 @@ impl MsSqlConn {
             cfg.database(&config.dbname);
         }
         cfg.application_name(app_name);
-        cfg.authentication(tiberius::AuthMethod::sql_server(
-            &config.user,
-            &config.password,
-        ));
+        cfg.authentication(mssql_auth(config)?);
         // libpq-shaped sslmode: `disable` turns TDS encryption off entirely, `prefer`
         // and `require` encrypt without verifying the certificate, and the `verify-*`
         // modes encrypt and validate against the system trust store.
@@ -6752,8 +6780,81 @@ mod tests {
     }
     use crate::db::QueryOutcome;
 
+    #[test]
+    fn mssql_auth_follows_the_configured_method() {
+        let mut cfg = ConnectionConfig {
+            host: "localhost".into(),
+            port: 1433,
+            user: "sa".into(),
+            password: "pw".into(),
+            path: None,
+            ..mem("mssql")
+        };
+        assert!(matches!(
+            mssql_auth(&cfg),
+            Ok(tiberius::AuthMethod::SqlServer(_))
+        ));
+        cfg.auth = Some("password".into());
+        assert!(matches!(
+            mssql_auth(&cfg),
+            Ok(tiberius::AuthMethod::SqlServer(_))
+        ));
+
+        cfg.user.clear();
+        cfg.password.clear();
+        cfg.auth = Some(db::WINDOWS_AUTH.into());
+        cfg.validate().unwrap();
+        // SSPI exists on Windows only. Elsewhere the connect is refused with the
+        // reason, before anything is dialled — never downgraded to an empty SQL login.
+        #[cfg(windows)]
+        assert!(matches!(
+            mssql_auth(&cfg),
+            Ok(tiberius::AuthMethod::Integrated)
+        ));
+        #[cfg(not(windows))]
+        assert!(mssql_auth(&cfg)
+            .unwrap_err()
+            .message
+            .contains("needs Tusk running on Windows"));
+    }
+
+    /// Both refusals happen before a tunnel or socket is opened: the address is
+    /// TEST-NET-1, which would otherwise hang until the connect timeout.
+    #[tokio::test]
+    async fn mssql_sign_in_refusals_come_before_dialling() {
+        let cfg = ConnectionConfig {
+            host: "192.0.2.1".into(),
+            port: 1433,
+            path: None,
+            ..mem("mssql")
+        };
+        let started = std::time::Instant::now();
+        let no_login = connect(&cfg).await.err().unwrap();
+        assert!(
+            no_login.message.contains("Enter a SQL Server login")
+                && no_login.message.contains("Windows authentication"),
+            "{}",
+            no_login.message
+        );
+        #[cfg(not(windows))]
+        {
+            let windows = ConnectionConfig {
+                auth: Some(db::WINDOWS_AUTH.into()),
+                ..cfg.clone()
+            };
+            let refused = connect(&windows).await.err().unwrap();
+            assert!(
+                refused.message.contains("needs Tusk running on Windows"),
+                "{}",
+                refused.message
+            );
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
     fn mem(driver: &str) -> ConnectionConfig {
         ConnectionConfig {
+            auth: None,
             driver: Some(driver.to_string()),
             host: String::new(),
             port: 0,

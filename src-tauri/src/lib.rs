@@ -577,14 +577,16 @@ async fn connect_profile(
         .into_iter()
         .find(|x| x.id == id)
         .ok_or_else(|| AppError::new("no such profile"))?;
-    // Embedded drivers have no password — skip the keychain entirely.
-    let embedded = matches!(p.driver.as_deref(), Some("duckdb") | Some("sqlite"));
-    let password = if embedded {
+    // Embedded drivers have no password, and neither does Windows authentication —
+    // skip the keychain entirely.
+    let passwordless = matches!(p.driver.as_deref(), Some("duckdb") | Some("sqlite"))
+        || p.auth.as_deref() == Some(db::WINDOWS_AUTH);
+    let password = if passwordless {
         None
     } else {
         profiles::get_password(&id)
     };
-    if !embedded && p.save_password && password.as_deref().unwrap_or("").is_empty() {
+    if !passwordless && p.save_password && password.as_deref().unwrap_or("").is_empty() {
         return Err(AppError::new(
             "couldn't read the saved password from the keychain. Reconnect via the form, or save the connection again.",
         ));
@@ -604,6 +606,7 @@ async fn connect_profile(
         }
     }
     let config = ConnectionConfig {
+        auth: p.auth.clone(),
         driver: p.driver.clone(),
         host: p.host,
         port: p.port,
@@ -1253,6 +1256,7 @@ mod bind_param_tests {
     #[test]
     fn connection_config_rejects_unknown_security_modes_and_ports() {
         let mut cfg = ConnectionConfig {
+            auth: None,
             driver: Some("postgres".into()),
             host: "localhost".into(),
             port: 5432,
@@ -1274,8 +1278,57 @@ mod bind_param_tests {
         assert!(cfg.validate().is_err());
     }
 
+    #[test]
+    fn windows_authentication_is_sql_server_only_and_takes_no_credentials() {
+        let mut cfg = ConnectionConfig {
+            auth: Some("windows".into()),
+            driver: Some("mssql".into()),
+            host: "localhost".into(),
+            port: 1433,
+            user: String::new(),
+            password: String::new(),
+            dbname: String::new(),
+            sslmode: None,
+            read_only: false,
+            path: None,
+            ssh: None,
+        };
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.windows_auth());
+
+        // A user or password would be ignored by SSPI, so it is refused instead of
+        // letting the session look like it belongs to the named account.
+        cfg.user = "sa".into();
+        assert!(cfg.validate().is_err());
+        cfg.user.clear();
+        cfg.password = "secret".into();
+        assert!(cfg.validate().is_err());
+        cfg.password.clear();
+
+        for driver in ["postgres", "mysql", "sqlite", "duckdb"] {
+            cfg.driver = Some(driver.into());
+            assert!(cfg.validate().is_err(), "{driver} accepted Windows auth");
+        }
+        cfg.driver = Some("mssql".into());
+
+        cfg.auth = Some("kerberos".into());
+        assert!(cfg.validate().is_err());
+        cfg.auth = Some("password".into());
+        assert!(cfg.validate().is_ok());
+        assert!(!cfg.windows_auth());
+        cfg.auth = None;
+        assert!(cfg.validate().is_ok());
+
+        // An absent field is the password login every existing payload means.
+        let legacy: ConnectionConfig =
+            serde_json::from_str(r#"{"driver":"mssql","host":"h","port":1433,"user":"sa"}"#)
+                .unwrap();
+        assert!(legacy.auth.is_none());
+    }
+
     fn sqlite_cancel_config() -> ConnectionConfig {
         ConnectionConfig {
+            auth: None,
             driver: Some("sqlite".into()),
             host: String::new(),
             port: 1,
@@ -1357,6 +1410,7 @@ mod bind_param_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("disconnect.sqlite");
         let cfg = ConnectionConfig {
+            auth: None,
             driver: Some("sqlite".into()),
             host: String::new(),
             port: 1,

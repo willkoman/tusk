@@ -2808,6 +2808,7 @@ mod tests {
 
     fn mem(driver: &str) -> ConnectionConfig {
         ConnectionConfig {
+            auth: None,
             driver: Some(driver.to_string()),
             host: String::new(),
             port: 0,

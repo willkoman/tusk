@@ -92,9 +92,16 @@ russh = { version = "0.65.1", default-features = false, features = ["ring", "rsa
 # rather than the fork's rustls feature: its rustls path hardcodes aws-lc-rs, whose
 # CMake+NASM toolchain this project avoids (see the rustls note above), while
 # native-tls is already the TLS backend of the PostgreSQL driver — SChannel on
-# Windows, SecureTransport on macOS, OpenSSL on Linux. `winauth` stays off because
-# Tusk offers SQL authentication only.
-tiberius-ng = { version = "0.13.1", default-features = false, features = ["native-tls", "tds73", "chrono"] }
+# Windows, SecureTransport on macOS, OpenSSL on Linux. `winauth` is the Windows-only
+# SSPI binding behind "Windows authentication" (`AuthMethod::Integrated`: sign in as
+# the account running Tusk). The feature is on everywhere, but tiberius only depends on
+# the crate under `cfg(windows)`, so nothing is compiled on macOS/Linux. Its Unix
+# counterparts stay off: `integrated-auth-gssapi` links the system Kerberos library
+# through bindgen, and `sspi-rs` brings a large dependency tree for NTLM alone.
+# winauth 0.0.5 pins `rand` 0.7.3 (RUSTSEC-2026-0097, unsound `ThreadRng` under rand's
+# `log` feature, which is off here). Its only `thread_rng` calls are in the NTLMv2
+# client behind `AuthMethod::Windows`, which Tusk does not construct.
+tiberius-ng = { version = "0.13.1", default-features = false, features = ["native-tls", "tds73", "chrono", "winauth"] }
 # Hashed `|1|salt|hash` host patterns in `~/.ssh/known_hosts` (HMAC-SHA1, per the
 # OpenSSH format). Tusk parses known_hosts itself: russh's parser aborts the whole
 # file on one line it cannot decode, which silently downgraded a CHANGED host key to

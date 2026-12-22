@@ -370,6 +370,7 @@ async fn ensure_reuses_a_live_tunnel_and_rebuilds_a_dead_one() {
     trust(&dir, ssh_server.port, &ssh_server.host_key);
 
     let config = ConnectionConfig {
+        auth: None,
         driver: Some("postgres".into()),
         host: "127.0.0.1".into(),
         port: db_port,
@@ -462,6 +463,7 @@ async fn postgres_connects_through_a_real_sshd() {
     ssh::set_trust_dir(dir.path().to_path_buf());
 
     let config = ConnectionConfig {
+        auth: None,
         driver: Some("postgres".into()),
         // Resolved inside the SSH container, not on this machine.
         host: std::env::var("TUSK_TEST_SSH_DB_HOST").unwrap_or_else(|_| "tusk-it-pg".into()),

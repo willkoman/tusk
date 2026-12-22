@@ -3165,6 +3165,7 @@ mod tests {
 
     async fn embedded_backend(driver: &str) -> Backend {
         let cfg = crate::db::ConnectionConfig {
+            auth: None,
             driver: Some(driver.into()),
             host: String::new(),
             port: 0,

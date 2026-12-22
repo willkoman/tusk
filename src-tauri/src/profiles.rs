@@ -52,6 +52,10 @@ pub struct Profile {
     /// a file written by a newer Tusk degrades quietly instead of mis-labelling.
     #[serde(default)]
     pub environment: Option<String>,
+    /// `ConnectionConfig.auth`: absent = a password login, "windows" = SQL Server
+    /// Windows authentication. Such a profile has no user and no saved password.
+    #[serde(default)]
+    pub auth: Option<String>,
 }
 
 /// The keychain account holding this profile's SSH secret. Distinct from the DB
@@ -160,6 +164,9 @@ fn same_destination(a: &Profile, b: &Profile) -> bool {
         && a.user == b.user
         && a.dbname == b.dbname
         && a.path.as_deref().unwrap_or("") == b.path.as_deref().unwrap_or("")
+        // Who signs in is part of the destination: a saved password belongs to a
+        // password login, never to a profile that has since changed how it signs in.
+        && a.auth.as_deref().unwrap_or("password") == b.auth.as_deref().unwrap_or("password")
         && same_ssh_endpoint(a, b)
 }
 
@@ -337,7 +344,15 @@ pub fn upsert(
     {
         return Err(AppError::new("password exceeds the 65536-byte limit"));
     }
+    // Windows authentication has no password: the operating system vouches for the
+    // account, so there is nothing to keep in the keychain.
+    if p.auth.as_deref() == Some(crate::db::WINDOWS_AUTH) && p.save_password {
+        return Err(AppError::new(
+            "Windows authentication has no password to save: turn off Save password",
+        ));
+    }
     ConnectionConfig {
+        auth: p.auth.clone(),
         driver: p.driver.clone(),
         host: p.host.clone(),
         port: p.port,
@@ -555,6 +570,7 @@ mod tests {
             ssh: None,
             save_ssh_secret: false,
             environment: None,
+            auth: None,
         }
     }
 
@@ -787,5 +803,48 @@ mod tests {
         assert!(p.ssh.is_none());
         assert!(p.environment.is_none());
         assert!(!p.save_ssh_secret);
+        assert!(p.auth.is_none());
+    }
+
+    #[test]
+    fn windows_authentication_round_trips_and_never_keeps_a_password() {
+        let windows = Profile {
+            driver: Some("mssql".into()),
+            port: 1433,
+            user: String::new(),
+            save_password: false,
+            auth: Some("windows".into()),
+            ..profile()
+        };
+        let json = serde_json::to_string(&windows).unwrap();
+        assert!(json.contains("\"auth\":\"windows\""));
+        let back: Profile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.auth.as_deref(), Some("windows"));
+
+        // Switching an existing SQL-login profile to Windows authentication removes
+        // its saved password; it is never carried to the other way of signing in.
+        let sql_login = Profile {
+            driver: Some("mssql".into()),
+            port: 1433,
+            user: String::new(),
+            ..profile()
+        };
+        assert!(!same_destination(&sql_login, &windows));
+        assert_eq!(
+            credential_change(&windows, Some(&sql_login), None).unwrap(),
+            CredentialChange::Delete
+        );
+        // And switching back needs the password typed again.
+        let relogin = Profile {
+            save_password: true,
+            ..sql_login.clone()
+        };
+        assert!(credential_change(&relogin, Some(&windows), None).is_err());
+        // An absent `auth` and an explicit "password" are the same login.
+        let explicit = Profile {
+            auth: Some("password".into()),
+            ..sql_login.clone()
+        };
+        assert!(same_destination(&sql_login, &explicit));
     }
 }

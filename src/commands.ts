@@ -52,6 +52,9 @@ export type Profile = {
   save_ssh_secret: boolean;
   /** "dev" | "staging" | "prod"; null/absent = untagged. See src/environment.ts. */
   environment?: string | null;
+  /** "windows" = SQL Server Windows authentication (no user, no saved password);
+   *  null/absent = a password login. See `WINDOWS_AUTH` in src/connections.ts. */
+  auth?: string | null;
 };
 
 /** Monitor cadence as `monitor_start` / `monitor_configure` take it. */

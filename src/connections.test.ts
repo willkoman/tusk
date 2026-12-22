@@ -24,6 +24,10 @@ import {
   shouldAutoConnect,
   stepConnection,
   upsertConnection,
+  networkAddress,
+  usesWindowsAuth,
+  windowsAuthAvailable,
+  WINDOWS_AUTH,
   type Connected,
   type ConnectionState,
 } from "./connections";
@@ -292,5 +296,32 @@ describe("connectionLabel with a typed name", () => {
 
   it("ignores a blank name", () => {
     expect(connectionLabel(base({ name: "   " }))).toBe("postgres");
+  });
+});
+
+describe("SQL Server Windows authentication", () => {
+  const profile = { driver: "mssql", auth: WINDOWS_AUTH, user: "", host: "localhost", port: 1433, dbname: "shop" };
+
+  it("is read only on SQL Server", () => {
+    expect(usesWindowsAuth(profile)).toBe(true);
+    expect(usesWindowsAuth({ driver: "mssql" })).toBe(false);
+    expect(usesWindowsAuth({ driver: "mssql", auth: null })).toBe(false);
+    expect(usesWindowsAuth({ driver: "mssql", auth: "password" })).toBe(false);
+    // A value left behind by a driver switch must not turn another engine passwordless.
+    expect(usesWindowsAuth({ driver: "postgres", auth: WINDOWS_AUTH })).toBe(false);
+    expect(usesWindowsAuth({ auth: WINDOWS_AUTH })).toBe(false);
+  });
+
+  it("is offered on Windows, and while the host OS is still unknown", () => {
+    expect(windowsAuthAvailable("windows")).toBe(true);
+    expect(windowsAuthAvailable("")).toBe(true);
+    expect(windowsAuthAvailable("linux")).toBe(false);
+    expect(windowsAuthAvailable("macos")).toBe(false);
+  });
+
+  it("shows how the profile signs in instead of an empty user", () => {
+    expect(networkAddress(profile)).toBe("localhost:1433/shop · Windows account");
+    expect(networkAddress({ ...profile, auth: null, user: "sa" })).toBe("sa@localhost:1433/shop");
+    expect(networkAddress({ driver: "postgres", user: "app", host: "db", port: 5432, dbname: "x" })).toBe("app@db:5432/x");
   });
 });

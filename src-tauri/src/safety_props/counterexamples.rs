@@ -188,3 +188,37 @@ fn mysql_backslash_quote_is_refused_before_execution() {
     assert_eq!(items(MYSQL_BACKSLASH, E::MySql), None);
     assert!(refused_read_only(MYSQL_BACKSLASH, E::MySql));
 }
+
+// ---- Gap 8 (OPEN, oracle only): an `E''` string as a DuckDB column alias --------------------
+// Found 2026-12-22 by `oracle::duckdb_reads_every_script_the_way_tusk_does`, about one
+// run in several. DuckDB nests comments, so the block comment swallows `zq0x0q; --` and
+// the statement is `select 1 as E''`: DuckDB takes a string as an alias and, the string
+// being empty, names the column `1`. Tusk tokenizes it the same way (one statement, the
+// marker is not a code word); what disagrees is the ORACLE's `alias_name`, which strips
+// one byte from each end of the token `E''` and predicts a column named `'`. So neither
+// the splitter nor the read-only guard is wrong here, but the property fails whenever
+// the generator produces the shape. The fix belongs in `oracle::alias_name` (step over
+// the `E` prefix; an empty alias predicts no column name).
+const DUCK_EMPTY_ESCAPE_ALIAS: &str = "select  1 as /*/**/ zq0x0q; --*/E''\n";
+
+#[test]
+fn engine_reads_duckdb_empty_escape_string_alias() {
+    let engine = super::oracle::Duck::new()
+        .reading(DUCK_EMPTY_ESCAPE_ALIAS)
+        .unwrap();
+    assert_eq!(engine, vec![vec!["1".to_string()]]);
+    assert_eq!(items(DUCK_EMPTY_ESCAPE_ALIAS, E::DuckDb), Some(1));
+}
+
+#[test]
+#[ignore = "gap 8: the oracle misreads an E'' alias (see the comment above)"]
+fn gap_8_oracle_reads_an_empty_escape_string_alias() {
+    let engine = super::oracle::Duck::new()
+        .reading(DUCK_EMPTY_ESCAPE_ALIAS)
+        .unwrap();
+    let tusk = super::oracle::tusk_reading(DUCK_EMPTY_ESCAPE_ALIAS, E::DuckDb);
+    assert!(
+        super::oracle::agrees(&tusk, &engine),
+        "duckdb: {engine:?}\ntusk: {tusk:?}"
+    );
+}

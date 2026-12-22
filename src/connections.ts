@@ -29,6 +29,38 @@ export const driverMascot = (id?: string | null): string =>
 export const driverLabel = (id?: string | null): string =>
   DRIVERS.find((d) => d.id === id)?.label ?? "PostgreSQL";
 
+// --- authentication ---------------------------------------------------------
+
+/** `auth` on a connect payload or a saved profile for SQL Server Windows
+ *  authentication (a "trusted connection"): the session is the Windows account
+ *  running Tusk, with no user and no password. Absent = the driver's password
+ *  login. Mirrors `db::WINDOWS_AUTH` in Rust. */
+export const WINDOWS_AUTH = "windows";
+
+/** True when this connection signs in with Windows authentication. Only SQL Server
+ *  has it, so a stray value on another driver reads as a password login. */
+export const usesWindowsAuth = (p: { driver?: string | null; auth?: string | null }): boolean =>
+  p.driver === "mssql" && p.auth === WINDOWS_AUTH;
+
+/** Windows authentication needs Tusk on Windows (it goes through SSPI). `os` is
+ *  `diag_info`'s; while it is still unknown the choice stays offered and the backend,
+ *  which refuses with the reason, decides. */
+export const windowsAuthAvailable = (os: string): boolean => os === "" || os === "windows";
+
+/** A saved network profile's one-line address. A Windows-authenticated profile has
+ *  no user to show, so it says how it signs in instead of printing a bare `@host`. */
+export const networkAddress = (p: {
+  driver?: string | null;
+  auth?: string | null;
+  user: string;
+  host: string;
+  port: number;
+  dbname: string;
+}): string =>
+  usesWindowsAuth(p)
+    ? `${p.host}:${p.port}/${p.dbname} · Windows account`
+    : `${p.user}@${p.host}:${p.port}/${p.dbname}`;
+
 // --- shared backend-facing types -------------------------------------------
 
 /** Per-driver feature flags from the backend `capabilities` command. */

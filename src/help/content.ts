@@ -38,12 +38,12 @@ export const TOPICS: Topic[] = [
       {
         "k": "list",
         "items": [
-          "**Click** — connects when embedded or the password is saved; otherwise loads the form for the password.",
+          "**Click** — connects when embedded, when the password is saved, or when the profile uses Windows authentication; otherwise loads the form for the password.",
           "**Right-click** — Connect, Edit, Duplicate, Set as default / Unset default, Copy connection string, Delete….",
           "**Delete…** confirms, then removes the profile and its keychain password. The database is untouched.",
           "**Set as default** connects on launch. Exactly one profile holds the flag.",
           "**Try to continue** after a connect error offers the profile in the reopen list instead of connecting it.",
-          "*Copy connection string* yields `postgresql://user@host:port/db`, with `?sslmode=` when it differs from `prefer`. The password is excluded."
+          "*Copy connection string* yields `postgresql://user@host:port/db`, with `?sslmode=` when it differs from `prefer`. The password is excluded. A Windows-authenticated SQL Server profile has no user: `sqlserver://host:port/db?integratedSecurity=true`."
         ]
       },
       {
@@ -56,7 +56,8 @@ export const TOPICS: Topic[] = [
         "items": [
           "**PostgreSQL / MySQL / SQL Server** — Host, Port, User, Password, Database, SSL Mode, and an optional **SSH tunnel** section.",
           "Switching driver moves the default port (5432 / 3306 / 1433). *Database* is optional away from PostgreSQL.",
-          "SQL Server takes a SQL login; Windows integrated authentication isn't supported yet.",
+          "**SQL Server** adds an **Authentication** choice. *SQL Server login* takes a user and password. *Windows authentication* signs in as the Windows account running Tusk (a trusted connection): the User and Password fields disappear and nothing is stored in the keychain. It works only in Tusk on Windows; on macOS and Linux the choice is disabled, and a profile saved with it elsewhere is refused with the reason.",
+          "Windows authentication still connects over TCP to the host and port in the form. A local instance (SQL Server Express, a named instance) needs TCP/IP enabled in SQL Server Configuration Manager, and the Port field must hold the port it listens on; `host\\instance` names are not looked up.",
           "**DuckDB / SQLite** — one **Database file** field with *Browse…*; blank means an in-memory database. No password or SSL."
         ]
       },

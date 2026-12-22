@@ -56,6 +56,7 @@ const STANDARD_TYPES: Eng = Eng {
 
 fn base() -> ConnectionConfig {
     ConnectionConfig {
+        auth: None,
         driver: None,
         host: String::new(),
         port: 0,

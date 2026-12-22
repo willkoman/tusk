@@ -139,6 +139,10 @@ import {
   claimFirstMount,
   shouldAutoConnect,
   stepConnection,
+  networkAddress,
+  usesWindowsAuth,
+  windowsAuthAvailable,
+  WINDOWS_AUTH,
   type ConnectionState,
   type Connected,
   type TableInfo,
@@ -412,7 +416,9 @@ function App() {
   // The running version, shown in the status bar and on the connect screen. Empty
   // outside Tauri or until the backend answers; the label hides itself then.
   const [appVersion, setAppVersion] = createSignal("");
-  void commands.diagInfo().then((info) => setAppVersion(info.version)).catch(() => {});
+  // The host OS, for choices only one platform has (SQL Server Windows authentication).
+  const [appOs, setAppOs] = createSignal("");
+  void commands.diagInfo().then((info) => { setAppVersion(info.version); setAppOs(info.os); }).catch(() => {});
   const [helpOpen, setHelpOpen] = createSignal(false);
   // "DDL & relationships" viewer (read-only — standalone signal, not DialogState).
   // name=null = opened from a schema node, straight into the whole-schema ERD.
@@ -530,6 +536,11 @@ function App() {
   const [host, setHost] = createSignal("localhost");
   const [port, setPort] = createSignal(5432);
   const [user, setUser] = createSignal("");
+  // SQL Server only: sign in as the Windows account running Tusk instead of with a
+  // SQL Server login. `windowsAuth()` is the form's verdict, so a value left over
+  // from another driver can never reach a payload.
+  const [authMode, setAuthMode] = createSignal<"password" | typeof WINDOWS_AUTH>("password");
+  const windowsAuth = () => usesWindowsAuth({ driver: driver(), auth: authMode() });
   const [password, setPassword] = createSignal("");
   const [dbname, setDbname] = createSignal("postgres");
   const [savePassword, setSavePassword] = createSignal(false);
@@ -2930,6 +2941,7 @@ function App() {
     setHost("localhost");
     setPort(5432);
     setUser("");
+    setAuthMode("password");
     setPassword("");
     setDbname("postgres");
     setPath("");
@@ -2950,6 +2962,7 @@ function App() {
     setHost(p.host);
     setPort(p.port);
     setUser(p.user);
+    setAuthMode(usesWindowsAuth(p) ? WINDOWS_AUTH : "password");
     setPassword("");
     setDbname(p.dbname);
     setPath(p.path ?? "");
@@ -3027,9 +3040,10 @@ function App() {
     !!p.ssh && sshNeedsSecret(p.ssh.auth) && !p.save_ssh_secret;
 
   function useProfile(p: Profile) {
-    // Embedded profiles need no password; saved-password profiles connect directly.
+    // Embedded profiles need no password; saved-password profiles connect directly,
+    // and so do Windows-authenticated ones, which have no password to ask for.
     if (isEmbeddedDriver(p.driver)) connectProfile(p.id);
-    else if (p.save_password && !sshSecretMissing(p)) connectProfile(p.id);
+    else if ((p.save_password || usesWindowsAuth(p)) && !sshSecretMissing(p)) connectProfile(p.id);
     else editProfile(p);
   }
 
@@ -3240,7 +3254,10 @@ function App() {
       const submittedDriver = driver();
       const submittedPath = path();
       const submittedHost = host();
-      const submittedUser = user();
+      // Windows authentication is the account running Tusk: no user, no password, and
+      // whatever those fields held before the switch must not travel.
+      const submittedWindowsAuth = windowsAuth();
+      const submittedUser = submittedWindowsAuth ? "" : user();
       const submittedDatabase = dbname();
       // The tag is offered on the form, so it must hold for this session whether or
       // not the user saves a profile: a connect-and-go into production still gets the
@@ -3267,23 +3284,31 @@ function App() {
             host: submittedHost,
             port: networkPort,
             user: submittedUser,
-            password: password(),
+            password: submittedWindowsAuth ? "" : password(),
             dbname: submittedDatabase,
             sslmode: sslmode(),
             read_only: readOnly(),
             ssh: sshConfig,
+            ...(submittedWindowsAuth ? { auth: WINDOWS_AUTH } : {}),
           };
+      // No version before Windows authentication could have stored anything for such
+      // a session, and the legacy key has no slot for how it signs in.
       const submittedLegacyKey = isFile
         ? `adhoc:${submittedDriver}:${submittedPath || ":memory:"}`
-        : `adhoc:${submittedHost}:${networkPort}:${submittedDatabase}:${submittedUser}`;
+        : submittedWindowsAuth
+          ? null
+          : `adhoc:${submittedHost}:${networkPort}:${submittedDatabase}:${submittedUser}`;
+      // Like the tunnel suffix below: appended only for a Windows-authenticated
+      // session, so every existing key stays byte-identical.
+      const authKey = submittedWindowsAuth ? ["auth", WINDOWS_AUTH] : [];
       // A tunnelled connection is a different destination than the same host/port
       // reached directly, so it gets its own key. The suffix is appended only when a
       // tunnel is in play, which leaves every existing key byte-identical.
       const submittedKey = `adhoc:${JSON.stringify(isFile
         ? [submittedDriver, submittedPath || ":memory:"]
         : sshConfig
-          ? [submittedDriver, submittedHost, networkPort, submittedDatabase, submittedUser, "ssh", sshConfig.host, sshConfig.port, sshConfig.user]
-          : [submittedDriver, submittedHost, networkPort, submittedDatabase, submittedUser])}`;
+          ? [submittedDriver, submittedHost, networkPort, submittedDatabase, submittedUser, ...authKey, "ssh", sshConfig.host, sshConfig.port, sshConfig.user]
+          : [submittedDriver, submittedHost, networkPort, submittedDatabase, submittedUser, ...authKey])}`;
       const submittedTarget = isFile
         ? basename(submittedPath || ":memory:")
         : submittedDatabase || submittedHost;
@@ -3355,15 +3380,18 @@ function App() {
         if (problem) throw new Error(problem);
       }
       const saveSshSecret = !!sshState?.enabled && sshState.saveSecret && sshNeedsSecret(sshState.auth);
+      // A Windows-authenticated profile has no user and nothing for the keychain.
+      const windows = windowsAuth();
+      const keepPassword = !embedded && !windows && savePassword();
       const p = await commands.saveProfile(
         {
           id: editingId(),
           name: name() || (embedded ? basename(path() || ":memory:") : host()),
           host: host(),
           port: networkPort,
-          user: user(),
+          user: windows ? "" : user(),
           dbname: dbname(),
-          save_password: !embedded && savePassword(),
+          save_password: keepPassword,
           sslmode: sslmode(),
           read_only: readOnly(),
           default_connect: defaultConnect(),
@@ -3373,8 +3401,9 @@ function App() {
           // Metadata only — the secret travels in `sshSecret` and lands in the keychain.
           ssh: sshState ? sshPayload(sshState, false) : null,
           save_ssh_secret: saveSshSecret,
+          auth: windows ? WINDOWS_AUTH : null,
         },
-        !embedded && savePassword() && password() ? password() : null,
+        keepPassword && password() ? password() : null,
         saveSshSecret && sshState?.secret ? sshState.secret : null,
       );
       setEditingId(p.id);
@@ -5624,13 +5653,19 @@ function App() {
   function connString(p: Profile) {
     if (isEmbeddedDriver(p.driver)) return p.path || ":memory:";
     const scheme = p.driver === "mysql" ? "mysql" : p.driver === "mssql" ? "sqlserver" : "postgresql";
-    const base = `${scheme}://${p.user}@${p.host}:${p.port}/${p.dbname}`;
-    return p.sslmode && p.sslmode !== "prefer" ? `${base}?sslmode=${p.sslmode}` : base;
+    // A Windows-authenticated profile has no user: name the mechanism instead.
+    const windows = usesWindowsAuth(p);
+    const base = `${scheme}://${windows ? "" : `${p.user}@`}${p.host}:${p.port}/${p.dbname}`;
+    const params = [
+      ...(windows ? ["integratedSecurity=true"] : []),
+      ...(p.sslmode && p.sslmode !== "prefer" ? [`sslmode=${p.sslmode}`] : []),
+    ];
+    return params.length ? `${base}?${params.join("&")}` : base;
   }
   async function duplicateProfile(p: Profile) {
     try {
       await commands.saveProfile(
-        { id: "", name: `${p.name} copy`, host: p.host, port: p.port, user: p.user, dbname: p.dbname, save_password: false, sslmode: p.sslmode, read_only: p.read_only, default_connect: false, environment: p.environment ?? null, driver: p.driver ?? "postgres", path: p.path ?? null, ssh: p.ssh ?? null, save_ssh_secret: false },
+        { id: "", name: `${p.name} copy`, host: p.host, port: p.port, user: p.user, dbname: p.dbname, save_password: false, sslmode: p.sslmode, read_only: p.read_only, default_connect: false, environment: p.environment ?? null, driver: p.driver ?? "postgres", path: p.path ?? null, ssh: p.ssh ?? null, save_ssh_secret: false, auth: p.auth ?? null },
         null,
         null,
       );
@@ -5809,7 +5844,7 @@ function App() {
                               </Show>
                             </div>
                             <div class="profile-sub">
-                              <span class="profile-sub-text">{isEmbeddedDriver(p.driver) ? (p.path || ":memory:") : `${p.user}@${p.host}:${p.port}/${p.dbname}`}</span>
+                              <span class="profile-sub-text">{isEmbeddedDriver(p.driver) ? (p.path || ":memory:") : networkAddress(p)}</span>
                               <Show when={p.ssh}>{(t) => <span class="chip-ssh" title={`Tunnelled through ${t().user}@${t().host}:${t().port}`}>SSH</span>}</Show>
                               <Show when={p.save_password}><Icon name="lock" /></Show>
                             </div>
@@ -5887,8 +5922,27 @@ function App() {
                         <label>Host<input autocomplete="off" value={host()} onInput={(e) => setHost(e.currentTarget.value)} /></label>
                         <label>Port<input type="number" autocomplete="off" min="1" max="65535" step="1" value={port()} onInput={(e) => setPort(Number(e.currentTarget.value))} /></label>
                       </div>
-                      <label>User<input autocomplete="username" value={user()} onInput={(e) => setUser(e.currentTarget.value)} placeholder={driver() === "mysql" ? "root" : driver() === "mssql" ? "sa" : "postgres"} /></label>
-                      <label>Password<input type="password" autocomplete="current-password" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} placeholder={editingId() && savePassword() ? "•••••• (stored)" : ""} /></label>
+                      <Show when={driver() === "mssql"}>
+                        <label>Authentication
+                          <select value={authMode()} onChange={(e) => setAuthMode(e.currentTarget.value === WINDOWS_AUTH ? WINDOWS_AUTH : "password")}>
+                            <option value="password">SQL Server login</option>
+                            <option value={WINDOWS_AUTH} disabled={!windowsAuthAvailable(appOs()) && authMode() !== WINDOWS_AUTH}>
+                              {windowsAuthAvailable(appOs()) ? "Windows authentication" : "Windows authentication (Tusk on Windows only)"}
+                            </option>
+                          </select>
+                          <Show when={windowsAuth()}>
+                            <span class="field-hint">
+                              {windowsAuthAvailable(appOs())
+                                ? "Signs in as the Windows account running Tusk. There is no user or password to enter, and nothing is stored."
+                                : "Windows authentication signs in as the Windows account running Tusk, so it only works in Tusk on Windows. Use a SQL Server login here."}
+                            </span>
+                          </Show>
+                        </label>
+                      </Show>
+                      <Show when={!windowsAuth()}>
+                        <label>User<input autocomplete="username" value={user()} onInput={(e) => setUser(e.currentTarget.value)} placeholder={driver() === "mysql" ? "root" : driver() === "mssql" ? "sa" : "postgres"} /></label>
+                        <label>Password<input type="password" autocomplete="current-password" value={password()} onInput={(e) => setPassword(e.currentTarget.value)} placeholder={editingId() && savePassword() ? "•••••• (stored)" : ""} /></label>
+                      </Show>
                       <div class="field-row halves">
                         <label>Database<input autocomplete="off" value={dbname()} onInput={(e) => setDbname(e.currentTarget.value)} placeholder={driver() === "postgres" ? "postgres" : "(optional)"} /></label>
                         <label>SSL mode
@@ -5920,7 +5974,7 @@ function App() {
                   />
                 </Show>
                 <label class="checkbox"><input type="checkbox" checked={readOnly()} onChange={(e) => setReadOnly(e.currentTarget.checked)} />Read-only (block writes &amp; DDL)</label>
-                <Show when={!isEmbeddedDriver(driver())}>
+                <Show when={!isEmbeddedDriver(driver()) && !windowsAuth()}>
                   <label class="checkbox"><input type="checkbox" checked={savePassword()} onChange={(e) => setSavePassword(e.currentTarget.checked)} />Save password</label>
                 </Show>
                 <label class="checkbox"><input type="checkbox" checked={defaultConnect()} onChange={(e) => setDefaultConnect(e.currentTarget.checked)} />Connect on startup</label>

@@ -133,13 +133,46 @@ pub struct ConnectionConfig {
     /// Network drivers only.
     #[serde(default)]
     pub ssh: Option<crate::ssh::SshConfig>,
+    /// How the session signs in. Absent or "password" = the driver's own login with
+    /// `user`/`password`. "windows" (SQL Server only) = Windows authentication as the
+    /// account running Tusk: the operating system proves the identity through SSPI, so
+    /// `user` and `password` must be empty and nothing is stored in the keychain.
+    #[serde(default)]
+    pub auth: Option<String>,
 }
+
+/// `ConnectionConfig.auth` for Windows authentication (SQL Server's "trusted
+/// connection"). Mirrored by `WINDOWS_AUTH` in `src/connections.ts`.
+pub const WINDOWS_AUTH: &str = "windows";
 
 impl ConnectionConfig {
     pub fn validate(&self) -> Result<(), AppError> {
         let driver = self.driver.as_deref().unwrap_or("postgres");
         if !matches!(driver, "postgres" | "duckdb" | "sqlite" | "mysql" | "mssql") {
             return Err(AppError::new(format!("unknown driver: {driver}")));
+        }
+        match self.auth.as_deref() {
+            None | Some("password") => {}
+            Some(WINDOWS_AUTH) => {
+                if driver != "mssql" {
+                    return Err(AppError::new(
+                        "Windows authentication is only available for SQL Server",
+                    ));
+                }
+                // The session is the Windows account running Tusk. A user name here
+                // would be ignored, and the connection would look like it belonged to
+                // someone it does not.
+                if !self.user.is_empty() || !self.password.is_empty() {
+                    return Err(AppError::new(
+                        "Windows authentication signs in as the current Windows account: leave the user and password empty",
+                    ));
+                }
+            }
+            Some(other) => {
+                return Err(AppError::new(format!(
+                    "unknown authentication method: {other}"
+                )));
+            }
         }
         if matches!(driver, "postgres" | "mysql" | "mssql") {
             if let Some(ssh) = &self.ssh {
@@ -178,6 +211,11 @@ impl ConnectionConfig {
     /// True when this connection reaches the database through an SSH tunnel.
     pub fn tunnelled(&self) -> bool {
         self.ssh.is_some()
+    }
+
+    /// True when the session signs in with Windows authentication (see `auth`).
+    pub fn windows_auth(&self) -> bool {
+        self.auth.as_deref() == Some(WINDOWS_AUTH)
     }
 }
 

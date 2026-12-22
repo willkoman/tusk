@@ -1426,6 +1426,7 @@ mod tests {
     #[test]
     fn dial_config_redirects_only_the_endpoint() {
         let base = ConnectionConfig {
+            auth: None,
             driver: Some("postgres".into()),
             host: "db.internal".into(),
             port: 5432,
